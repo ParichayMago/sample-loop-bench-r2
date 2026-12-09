@@ -48,6 +48,19 @@ bool sample_peaks(const Sample *s, int c, int64_t a, int64_t b, float *mn, float
 int64_t sample_zero_near(const Sample *s, int64_t pos, int64_t radius, int64_t lo, int64_t hi);
 int64_t sample_zero_step(const Sample *s, int64_t pos, int dir, int64_t lo, int64_t hi);
 
+/* How well the end of a loop lines up with its start, from 0 to 1: the `span`
+ * frames of the recording that lead up to `loop_end` are compared, sample by
+ * sample, with the `span` frames that lead up to `loop_start`. 1 when they are
+ * the same wave, so that the loop comes round as if the note had never left;
+ * 0 when they have nothing in common or pull against each other. It is one
+ * minus the size of their difference next to the size of the two together, so
+ * a step in level counts against it as well as a wave out of step. Where the
+ * note begins less than `span` frames before the loop start, the frames that
+ * are missing are taken from after the two points instead. Returns -1 when
+ * the note does not have `span` frames to compare there: a loop that takes up
+ * the whole note, or all but a little of it. */
+double sample_match(const Sample *s, int64_t loop_start, int64_t loop_end, int64_t span);
+
 /* A starting loop inside the sustained part of the note. */
 void sample_default_loop(const Sample *s, int64_t *loop_start, int64_t *loop_end);
 

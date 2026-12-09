@@ -389,6 +389,28 @@ int64_t sample_zero_step(const Sample *s, int64_t pos, int dir, int64_t lo, int6
     return -1;
 }
 
+double sample_match(const Sample *s, int64_t loop_start, int64_t loop_end, int64_t span)
+{
+    int64_t before = span < loop_start ? span : loop_start;
+    int64_t after = span - before;
+    if (after > s->frames - loop_end) after = s->frames - loop_end;
+    if (span <= 0 || before + after < span)
+        return -1;
+    double both = 0, apart = 0;
+    for (int c = 0; c < s->channels; c++) {
+        const float *a = s->ch[c] + loop_end, *b = s->ch[c] + loop_start;
+        for (int64_t i = -before; i < after; i++) {
+            double d = (double)a[i] - b[i];
+            both += (double)a[i] * a[i] + (double)b[i] * b[i];
+            apart += d * d;
+        }
+    }
+    if (both <= 0)
+        return 1; /* silence matches silence */
+    double m = 1 - sqrt(apart / both);
+    return m > 0 ? m : 0;
+}
+
 void sample_default_loop(const Sample *s, int64_t *loop_start, int64_t *loop_end)
 {
     int64_t a = 0, b = s->frames;
