@@ -2068,6 +2068,210 @@ static void test_match(const Sample *s)
           100 * dflt, 100 * half);
 }
 
+/* The end fade: with looping off, or the playhead past the loop, the note
+ * runs on to the end of the recording, and its last frames are faded out. */
+static void test_end_fade(const Sample *s)
+{
+    enum { N = 60000, FRAMES = 30000 };
+    static float out[N], ref[N], tone[FRAMES];
+    const float *src = s->ch[0];
+    const int rate = s->rate, frames = (int)s->frames;
+    float natural = max_step(src, 0, frames);
+    int64_t ls = sample_zero_near(s, 12000, 200, 0, s->frames);
+    int64_t le = sample_zero_near(s, ls + 2250, 200, 0, s->frames);
+    Engine e;
+
+    /* The reed with looping off, through to its end: as recorded up to the
+     * fade, then each frame at left / (n + 1) of its level. A fade longer
+     * than the note is one over the whole of it. */
+    play_loop(&e, s, ls, le, 441);
+    CHECK(e.end_fade == 0, "an engine begins without an end fade");
+    static const int lengths[] = {1, 110, 2205, 50000};
+    for (size_t q = 0; q < sizeof lengths / sizeof *lengths; q++) {
+        int n = lengths[q], m = n < frames ? n : frames;
+        play_loop(&e, s, ls, le, 441);
+        engine_set_end_fade(&e, n);
+        engine_set_loop_on(&e, false);
+        memset(out, 0, sizeof out);
+        engine_render(&e, out, N);
+        double worst = 0;
+        for (int i = frames - m; i < frames; i++)
+            worst = fmax(worst, fabs(out[i] - (double)(frames - i) / (m + 1) * src[i]));
+        CHECK(!memcmp(out, src, sizeof(float) * (size_t)(frames - m)) && worst < 1e-7 &&
+              !e.playing && out[frames] == 0 && e.end_level == 1,
+              "with looping off and an end fade of %d frames the note is as recorded up to "
+              "its last %d, which fade out to nothing (within %.1g)", n, m, worst);
+    }
+
+    /* A tone that stops short: without the fade it ends on a step as large
+     * as its last sample, with it on none larger than its own. */
+    for (int i = 0; i < FRAMES; i++)
+        tone[i] = (float)(0.5 * sin(2 * M_PI * 220.5 * i / rate + 1));
+    float own = max_step(tone, 0, FRAMES), last = fabsf(tone[FRAMES - 1]);
+    float steps[2];
+    for (int with = 0; with <= 1; with++) {
+        engine_init(&e, tone, NULL, 1, FRAMES, rate);
+        engine_set_loop_on(&e, false);
+        engine_set_end_fade(&e, with ? rate / 200 : 0);
+        engine_play(&e, 0);
+        memset(out, 0, sizeof out);
+        engine_render(&e, out, N);
+        steps[with] = max_step(out, 0, N);
+    }
+    CHECK(last > 0.3f && fabsf(steps[0] - last) < 1e-6f && steps[1] <= own * 1.02f,
+          "a tone that stops short at %.2f of full scale ends on a step of %.4f as "
+          "recorded, and with an end fade of 5 ms on none larger than its own %.4f (%.4f)",
+          last, steps[0], own, steps[1]);
+
+    /* A loop that comes round is never touched, though it end where the
+     * recording does, inside what the end fade would fade. */
+    int same = 0;
+    for (int fade = 0; fade <= 441; fade += 441) {
+        for (int with = 0; with <= 1; with++) {
+            engine_init(&e, tone, NULL, 1, FRAMES, rate);
+            engine_set_loop(&e, 20000, FRAMES);
+            engine_set_fade(&e, fade);
+            engine_set_end_fade(&e, with ? 2205 : 0);
+            engine_play(&e, 0);
+            engine_render(&e, with ? out : ref, N);
+        }
+        same += !memcmp(out, ref, sizeof out) && e.playing && e.pos >= 20000;
+    }
+    CHECK(same == 2, "a loop that runs to the end of the recording comes round as it does "
+          "without an end fade, sample for sample, with a loop fade and without");
+
+    /* Past the loop the playhead is on its way to the end, looping or not. */
+    play_loop(&e, s, ls, le, 441);
+    engine_set_end_fade(&e, 110);
+    engine_play(&e, le + 5000);
+    memset(out, 0, sizeof out);
+    engine_render(&e, out, N);
+    int rest = frames - (int)le - 5000;
+    double worst = 0;
+    for (int i = rest - 110; i < rest; i++)
+        worst = fmax(worst, fabs(out[i] - (double)(rest - i) / 111 * src[le + 5000 + i]));
+    CHECK(!memcmp(out + e.fade_len, src + le + 5000 + e.fade_len,
+                  sizeof(float) * (size_t)(rest - 110 - e.fade_len)) && worst < 1e-7 && !e.playing,
+          "played from past the loop end with looping on, the release fades at its end too");
+
+    /* Looping turned off when the playhead is already within the fade of
+     * the end: it is faded from there over what is left. Turned on again,
+     * the level comes back up over 5 ms. Neither clicks. */
+    for (int back = 0; back <= 1; back++) {
+        engine_init(&e, tone, NULL, 1, FRAMES, rate);
+        engine_set_loop(&e, 20000, FRAMES);
+        engine_set_end_fade(&e, 2205);
+        engine_play(&e, 0);
+        memset(out, 0, sizeof out);
+        int at = FRAMES - 600, on = at + 300;
+        engine_render(&e, out, at);
+        engine_set_loop_on(&e, false);
+        if (back) {
+            engine_render(&e, out + at, on - at);
+            engine_set_loop_on(&e, true);
+            engine_render(&e, out + on, N - on);
+            double low = 0, high = 0;
+            for (int i = on - 4; i < on; i++)
+                low = fmax(low, fabs(out[i] / tone[i]));
+            /* Round the loop it is the tone again, in full, once 5 ms have gone. */
+            int ok = 1;
+            for (int i = on + e.fade_len; i < FRAMES; i++)
+                ok = ok && out[i] == tone[i];
+            for (int i = FRAMES; i < FRAMES + 3000; i++)
+                ok = ok && out[i] == tone[20000 + i - FRAMES];
+            for (int i = on; i < on + e.fade_len; i++)
+                high = fmax(high, fabs(out[i] - tone[i]));
+            CHECK(low < 0.52 && low > 0.45 && ok && e.playing &&
+                  max_step(out, at - 100, FRAMES + 3000) <= own * 1.02f,
+                  "looping turned on again half way down an end fade brings the note back up "
+                  "from %.2f of its level in 5 ms, and round its loop, without a click "
+                  "(largest step %.4f, the tone's %.4f)", low,
+                  max_step(out, at - 100, FRAMES + 3000), own);
+        } else {
+            engine_render(&e, out + at, N - at);
+            double worst = 0;
+            for (int i = at; i < FRAMES; i++)
+                worst = fmax(worst, fabs(out[i] - (double)(FRAMES - i) / 601 * tone[i]));
+            CHECK(!memcmp(out, tone, sizeof(float) * (size_t)at) && worst < 1e-7 && !e.playing &&
+                  max_step(out, at - 100, N) <= own * 1.02f,
+                  "looping turned off %d frames from the end, inside an end fade of 2205, "
+                  "fades the note from there over those %d (largest step %.4f, the tone's "
+                  "%.4f)", FRAMES - at, FRAMES - at, max_step(out, at - 100, N), own);
+        }
+    }
+
+    /* Stopped half way down the fade, the note dies from the level it has. */
+    engine_init(&e, tone, NULL, 1, FRAMES, rate);
+    engine_set_loop_on(&e, false);
+    engine_set_end_fade(&e, 2205);
+    engine_play(&e, 0);
+    memset(out, 0, sizeof out);
+    engine_render(&e, out, FRAMES - 1100);
+    float level = e.end_level;
+    engine_stop(&e);
+    engine_render(&e, out + FRAMES - 1100, 2000);
+    CHECK(fabsf(level - 0.5f) < 0.01f && max_step(out, FRAMES - 1200, FRAMES) <= own * 1.02f &&
+          out[FRAMES - 1100 + e.fade_len] == 0,
+          "stopped half way down an end fade, the note dies away from the level it had "
+          "there (%.2f), without a step up (largest step %.4f, the tone's %.4f)", level,
+          max_step(out, FRAMES - 1200, FRAMES), own);
+
+    /* The playhead told to stop so many frames on: it leaves its loop, plays
+     * that many frames more, and the end fade ends there. With fewer to go
+     * than the fade is long the note is faded over those there are. */
+    static const struct { int fade, more; } ends[] = {
+        {110, 5000}, {110, 110}, {2205, 700}, {0, 3000}, {110, 1}, {110, 0}, {110, 40000},
+    };
+    for (size_t q = 0; q < sizeof ends / sizeof *ends; q++) {
+        int n = ends[q].fade, more = ends[q].more, held = (int)le + 2 * (int)(le - ls) + 900;
+        play_loop(&e, s, ls, le, 441);
+        engine_set_end_fade(&e, n);
+        memset(out, 0, sizeof out);
+        engine_render(&e, out, held);
+        int64_t from = e.pos;
+        engine_end_in(&e, more);
+        engine_render(&e, out + held, N - held);
+        /* Never fewer than one frame, nor more than the recording has. */
+        int played = more < 1 ? 1 : more > frames - from ? frames - (int)from : more;
+        int faded = n < played ? n : played;
+        double worst = 0;
+        for (int i = 0; i < played; i++) {
+            int left = played - i;
+            double g = left <= faded ? (double)left / (faded + 1) : 1;
+            worst = fmax(worst, fabs(out[held + i] - g * src[from + i]));
+        }
+        CHECK(from > ls && from < le - 441 && worst < 1e-7 && out[held + played] == 0 &&
+              !memcmp(out + held, src + from, sizeof(float) * (size_t)(played - faded)) &&
+              !e.playing && !e.loop_on && e.pos == from + played &&
+              (!n || played < 2 || max_step(out, held - 100, N) <= natural),
+              "told to stop %d frames on with an end fade of %d, the note leaves its loop "
+              "and plays %d frames more, the last %d of them fading to nothing there%s", more,
+              n, played, faded, more > frames - from ? ": the recording ends first" : "");
+    }
+    /* The end is moved while the fade is under way: it goes on from the
+     * level it has. And looping turned on again takes the end away. */
+    play_loop(&e, s, ls, le, 441);
+    engine_set_end_fade(&e, 1000);
+    memset(out, 0, sizeof out);
+    int held = (int)le + 900;
+    engine_render(&e, out, held);
+    engine_end_in(&e, 1500);
+    engine_render(&e, out + held, 1000);
+    float before = e.end_level;
+    engine_end_in(&e, 200);
+    engine_render(&e, out + held + 1000, 50);
+    float during = e.end_level;
+    engine_set_loop_on(&e, true);
+    engine_render(&e, out + held + 1050, N - held - 1050);
+    CHECK(fabsf(before - 0.5f) < 0.01f && during < before && during > 0.3f &&
+          e.playing && e.loop_on && e.end_at == frames && e.pos >= ls && e.pos < le &&
+          e.end_level == 1 && max_step(out, held, N) <= natural * 1.05f,
+          "an end brought nearer half way down the fade fades on from that level (%.2f, then "
+          "%.2f), and looping turned on again has the note back in its loop at full level, "
+          "without a click (largest step %.4f, the note's %.4f)", before, during,
+          max_step(out, held, N), natural);
+}
+
 /* ---------- the keyboard ---------- */
 
 /* What the engine plays of the note from its start with that loop and fade,
@@ -2227,6 +2431,7 @@ static void test_keys(const Sample *s)
 
     /* The root key: the note as the engine plays it, sample for sample. */
     keys_init(&k, rate);
+    keys_set_release(&k, KEYS_FADE, k.release);
     root_stream(s, ls, le, fade, ref, N);
     memset(out, 0, sizeof out);
     press(&k, s, ls, le, fade, ROOT, ROOT);
@@ -2237,7 +2442,8 @@ static void test_keys(const Sample *s)
           keys_newest(&k)->eng.pos >= ls && keys_newest(&k)->eng.pos < le,
           "the note holds in its loop for as long as the key is down");
 
-    /* Let go, it dies away without a click and is gone. */
+    /* Let go with the release set to fade, it dies away without a click and
+     * is gone. */
     float step = max_step(out, N - 4000, N);
     memset(out, 0, sizeof out);
     keys_note_off(&k, ROOT);
@@ -2342,6 +2548,7 @@ static void test_keys(const Sample *s)
      * full scale. The same note twice is two notes. */
     static const int chord[] = {55, 59, 62, 67, 55, 43};
     keys_init(&k, rate);
+    keys_set_release(&k, KEYS_FADE, k.release);
     memset(mix, 0, sizeof mix);
     for (size_t q = 0; q < sizeof chord / sizeof *chord; q++)
         press(&k, s, ls, le, fade, chord[q], ROOT);
@@ -2393,12 +2600,726 @@ static void test_keys(const Sample *s)
     keys_init(&k, rate);
     for (int i = 0; i < KEYS_VOICES + 3; i++)
         press(&k, s, ls, le, fade, 40 + i, ROOT);
+    memset(mix, 0, sizeof mix);
+    keys_mix(&k, mix, k.cut);
     int oldest = 1000;
-    for (int i = 0; i < KEYS_VOICES; i++)
+    for (int i = 0; i < KEYS_SLOTS; i++)
         if (k.v[i].on && k.v[i].note < oldest)
             oldest = k.v[i].note;
     CHECK(keys_sounding(&k) == KEYS_VOICES && keys_newest(&k)->note == 40 + KEYS_VOICES + 2 &&
           oldest == 43, "past %d notes at once the oldest give way to the newest", KEYS_VOICES);
+}
+
+/* What a note does once its key is let go: it plays on from where it is
+ * through the rest of the note, or, set to fade, dies away over the fade
+ * length. */
+static void test_keys_release(const Sample *s)
+{
+    enum { N = 100000, ROOT = 55 };
+    static float out[N], ref[N], solo[N];
+    static Keys k;
+    const float *src = s->ch[0];
+    const int rate = s->rate, fade = rate / 50, frames = (int)s->frames;
+    float natural = max_step(src, 0, frames);
+
+    /* A loop of about twenty cycles, in step. */
+    int64_t ls = sample_zero_near(s, 12000, 200, 0, s->frames);
+    int64_t le = sample_zero_near(s, ls + 2250, 200, 0, s->frames);
+    int len = (int)(le - ls);
+
+    /* The root key, let go in the body of its loop after going round it
+     * some times: from there on it is the recording, to its last frame. */
+    int held = (int)le + 3 * len + len / 3;
+    keys_init(&k, rate);
+    CHECK(k.mode == KEYS_PLAY_OUT, "a note let go plays out unless it is set to fade");
+    root_stream(s, ls, le, fade, ref, held);
+    memset(out, 0, sizeof out);
+    press(&k, s, ls, le, fade, ROOT, ROOT);
+    keys_mix(&k, out, held);
+    int64_t at = k.v[0].eng.pos;
+    keys_note_off(&k, ROOT);
+    const Voice *v = keys_shown(&k);
+    CHECK(!keys_newest(&k) && keys_sounding(&k) == 1 && v && v->note == ROOT && !v->held &&
+          v->out && !v->rel_len && !v->eng.loop_on,
+          "a key let go is no longer held, and its note goes on sounding, out of its loop");
+    int rest = frames - (int)at;
+    keys_mix(&k, out + held, rest - 1);
+    CHECK(keys_sounding(&k) == 1 && keys_shown(&k) == v && v->eng.pos == frames - 1 &&
+          v->eng.pos > le, "it plays on past the loop end, to the last frame of the note");
+    keys_mix(&k, out + held + rest - 1, N - held - rest + 1);
+    int after = 0;
+    for (int i = held + rest; i < N; i++)
+        after += out[i] != 0;
+    CHECK(at > ls && at < le - fade && !memcmp(out, ref, sizeof(float) * (size_t)held) &&
+          !memcmp(out + held, src + at, sizeof(float) * (size_t)rest) && !after &&
+          keys_sounding(&k) == 0 && !keys_shown(&k),
+          "the root key let go at %.3f s, in its loop, plays the rest of the note from there "
+          "as recorded, sample for sample (%.3f s of it), and is gone when the note ends",
+          (double)at / rate, (double)rest / rate);
+    CHECK(max_step(out, held - 100, held + rest) <= natural,
+          "nothing clicks where it is let go, nor as it leaves the loop: the largest step is "
+          "%.4f, in the note %.4f", max_step(out, held - 100, held + rest), natural);
+
+    /* Let go before it has reached its loop, it is the whole recording. */
+    keys_init(&k, rate);
+    memset(out, 0, sizeof out);
+    press(&k, s, ls, le, fade, ROOT, ROOT);
+    keys_mix(&k, out, 3000);
+    keys_note_off(&k, ROOT);
+    keys_mix(&k, out + 3000, N - 3000);
+    CHECK(!memcmp(out, src, sizeof(float) * (size_t)frames) && out[frames] == 0 &&
+          keys_sounding(&k) == 0,
+          "let go in its attack, the note plays through its loop once and on to its end: the "
+          "recording, sample for sample");
+
+    /* Let go while the loop is fading back into its start: it is what the
+     * engine plays when looping is turned off at that moment. What had
+     * faded in fades away again and the note plays on from the loop end. */
+    double dip = 0, bump = 0;
+    float steepest = 0;
+    int cases = 0, same = 0, ends = 0;
+    for (int into = 1; into < fade; into += 37, cases++) {
+        int down = (int)le + 2 * len - fade + into;
+        Engine e;
+        play_loop(&e, s, ls, le, fade);
+        engine_render(&e, ref, down);
+        engine_set_loop_on(&e, false);
+        engine_render(&e, ref + down, N - down);
+        keys_init(&k, rate);
+        memset(out, 0, sizeof out);
+        press(&k, s, ls, le, fade, ROOT, ROOT);
+        keys_mix(&k, out, down);
+        int fading = k.v[0].eng.xf_len != 0;
+        keys_note_off(&k, ROOT);
+        keys_mix(&k, out + down, N - down);
+        int end = down + frames - (int)(le - fade + into);
+        same += fading && !memcmp(out, ref, sizeof out);
+        ends += !memcmp(out + end - 4000, src + frames - 4000, sizeof(float) * 4000) &&
+                out[end] == 0 && keys_sounding(&k) == 0;
+        steepest = fmaxf(steepest, max_step(out, down - 100, down + 2 * fade));
+        /* The level of the note where it leaves the loop, a cycle at a time,
+         * against the levels the recording has there and before the loop
+         * start, which are the two it was fading between. */
+        int cycle = len / 20;
+        for (int i = down - into; i + cycle <= down + fade; i += cycle / 4) {
+            double got = 0, end = 0, start = 0;
+            for (int j = 0; j < cycle; j++) {
+                int64_t o = i - (down - into) + j - fade;
+                got += (double)out[i + j] * out[i + j];
+                end += (double)src[le + o] * src[le + o];
+                start += (double)src[ls + o] * src[ls + o];
+            }
+            dip = fmax(dip, 10 * log10(fmin(end, start) / got));
+            bump = fmax(bump, 10 * log10(got / fmax(end, start)));
+        }
+    }
+    CHECK(cases >= 10 && same == cases && ends == cases,
+          "let go at %d moments of the loop fade, the note plays on from the loop end as the "
+          "engine does with looping turned off there, and ends as the recording does", cases);
+    CHECK(steepest <= natural * 1.05f && dip < 0.1 && bump < 0.1,
+          "what had faded in fades away without a click or a dip: the largest step is %.4f, "
+          "in the note %.4f, and the level stays between those of the two it was fading "
+          "between (%.2f dB under, %.2f dB over)", steepest, natural, dip, bump);
+
+    /* Other keys play out what the root key plays out, at their speed. */
+    static const int keys[] = {62, 43, 74};
+    for (size_t q = 0; q < sizeof keys / sizeof *keys; q++) {
+        int key = keys[q];
+        double ratio = note_ratio(key, ROOT);
+        int down = (int)((double)(le + len / 2) / ratio);
+        keys_init(&k, rate);
+        memset(out, 0, sizeof out);
+        press(&k, s, ls, le, fade, key, ROOT);
+        keys_mix(&k, out, down);
+        /* What its engine has played by now is what the root key would
+         * have, and is let go there. */
+        int got = (int)k.v[0].got;
+        Engine e;
+        play_loop(&e, s, ls, le, fade);
+        engine_render(&e, ref, got);
+        int64_t from = e.pos;
+        engine_set_loop_on(&e, false);
+        engine_render(&e, ref + got, N - got);
+        keys_note_off(&k, key);
+        int n = (int)fmin(N, (got + (double)(frames - from)) / ratio + 64);
+        keys_mix(&k, out + down, N - down);
+        double worst = 0, peak = 0;
+        int tail = 0;
+        for (int i = 0; i < n; i++) {
+            worst = fmax(worst, fabs(out[i] - stream_at(ref, N, i * ratio)));
+            peak = fmax(peak, fabs(out[i]));
+        }
+        for (int i = 0; i < N; i++)
+            if (fabsf(out[i]) > 1e-4f)
+                tail = i + 1;
+        char name[8];
+        note_name(key, name, sizeof name);
+        CHECK(from > ls && from < le && worst < 0.002 * peak && keys_sounding(&k) == 0 &&
+              abs(tail - (int)((got + (double)(frames - from)) / ratio)) < 300,
+              "%s let go in its loop plays out what the root key does, %+d semitones: the "
+              "rest of the note in %.2f s, within %.4f%% of its peak", name, key - ROOT,
+              (tail - down) / (double)rate, 100 * worst / peak);
+    }
+
+    /* A note that is playing out has left its loop for good: turning
+     * looping off and on, moving the loop or changing its fade under it
+     * changes nothing of it. */
+    keys_init(&k, rate);
+    memset(out, 0, sizeof out);
+    press(&k, s, ls, le, fade, ROOT, ROOT);
+    keys_mix(&k, out, held);
+    keys_note_off(&k, ROOT);
+    keys_mix(&k, out + held, 500);
+    keys_set_loop_on(&k, false);
+    keys_set_loop_on(&k, true);
+    keys_set_loop(&k, ls + 300, le + 4000);
+    keys_set_fade(&k, 3 * fade);
+    keys_mix(&k, out + held + 500, N - held - 500);
+    CHECK(!memcmp(out + held, src + at, sizeof(float) * (size_t)rest) && out[held + rest] == 0 &&
+          keys_sounding(&k) == 0,
+          "a note that is playing out stays out of its loop when looping is turned off and "
+          "on and the loop is moved under it");
+
+    /* The playhead to show: the key pressed last that is down, and with
+     * none down the note let go last. */
+    keys_init(&k, rate);
+    memset(out, 0, sizeof out);
+    for (int i = 0; i < 3; i++)
+        press(&k, s, ls, le, fade, 50 + i, ROOT);
+    int shown_held = keys_shown(&k) == keys_newest(&k) && keys_shown(&k)->note == 52;
+    keys_note_off(&k, 52);
+    int shown_next = keys_shown(&k)->note == 51 && keys_shown(&k)->held;
+    keys_note_off(&k, 50);
+    keys_note_off(&k, 51);
+    int shown_last = keys_shown(&k)->note == 51 && !keys_shown(&k)->held && !keys_newest(&k);
+    press(&k, s, ls, le, fade, 60, ROOT);
+    CHECK(shown_held && shown_next && shown_last && keys_shown(&k)->note == 60 &&
+          keys_sounding(&k) == 4,
+          "the note to show is the one from the key pressed last that is down, and with no "
+          "key down the one let go last");
+
+    /* Set to fade, a note let go dies away over the fade length, still
+     * going round its loop: what it would have played held, at a level
+     * that falls to nothing. */
+    static const int lengths[] = {1, 221, 1323, 11025};
+    for (size_t q = 0; q < sizeof lengths / sizeof *lengths; q++) {
+        int n = lengths[q];
+        keys_init(&k, rate);
+        keys_set_release(&k, KEYS_FADE, n);
+        root_stream(s, ls, le, fade, ref, N);
+        memset(out, 0, sizeof out);
+        press(&k, s, ls, le, fade, ROOT, ROOT);
+        keys_mix(&k, out, held);
+        keys_note_off(&k, ROOT);
+        int phase = keys_shown(&k) && !keys_shown(&k)->out && keys_shown(&k)->rel_len == n;
+        keys_mix(&k, out + held, n - 1);
+        int64_t pos = k.v[0].eng.pos;
+        int alive = keys_sounding(&k) == 1;
+        keys_mix(&k, out + held + n - 1, N - held - n + 1);
+        double worst = 0;
+        int tail = 0;
+        for (int i = 0; i < n; i++) {
+            double t = (double)(n - i) / n;
+            worst = fmax(worst, fabs(out[held + i] - t * t * ref[held + i]));
+        }
+        for (int i = held; i < N; i++)
+            if (out[i] != 0)
+                tail = i + 1 - held;
+        CHECK(phase && alive && pos >= ls && pos < le && tail <= n && (n < 3 || tail > n / 2) &&
+              worst < 1e-6 && keys_sounding(&k) == 0 &&
+              !memcmp(out, ref, sizeof(float) * (size_t)held),
+              "with a fade of %d frames a note let go dies away in its loop over %d (%.1f ms)",
+              n, tail, tail * 1000.0 / rate);
+        if (n > 2 * len)
+            CHECK(max_step(out, held - 100, held + n) <= natural * 1.05f,
+                  "a fade longer than the loop takes it round the loop as it dies, without "
+                  "a click (largest step %.4f)", max_step(out, held - 100, held + n));
+    }
+
+    /* Setting it to fade has the notes that are playing out die away from
+     * then; set back, one that is dying away goes on doing so, and the next
+     * note let go plays out. */
+    keys_init(&k, rate);
+    memset(out, 0, sizeof out);
+    press(&k, s, ls, le, fade, ROOT, ROOT);
+    keys_mix(&k, out, held);
+    keys_note_off(&k, ROOT);
+    keys_mix(&k, out + held, 2000);
+    keys_set_release(&k, KEYS_FADE, 1000);
+    int dying = keys_shown(&k) && keys_shown(&k)->rel_len == 1000;
+    keys_mix(&k, out + held + 2000, 300);
+    keys_set_release(&k, KEYS_PLAY_OUT, 1000);
+    press(&k, s, ls, le, fade, ROOT + 12, ROOT);
+    keys_note_off(&k, ROOT + 12);
+    int outs = 0;
+    for (int i = 0; i < KEYS_SLOTS; i++)
+        outs += k.v[i].on && k.v[i].out && !k.v[i].rel_len;
+    static Keys one;
+    keys_init(&one, rate);
+    memset(solo, 0, sizeof solo);
+    press(&one, s, ls, le, fade, ROOT + 12, ROOT);
+    keys_note_off(&one, ROOT + 12);
+    keys_mix(&one, solo + held + 2300, N - held - 2300);
+    keys_mix(&k, out + held + 2300, N - held - 2300);
+    double worst = 0;
+    for (int i = 0; i < 2000; i++)
+        worst = fmax(worst, fabs(out[held + i] - src[at + i]));
+    for (int i = 0; i < N - held - 2000; i++) {
+        double t = i < 1000 ? (double)(1000 - i) / 1000 : 0;
+        double want = (at + 2000 + i < frames ? t * t * src[at + 2000 + i] : 0) +
+                      solo[held + 2000 + i];
+        worst = fmax(worst, fabs(out[held + 2000 + i] - want));
+    }
+    CHECK(dying && outs == 1 && worst < 1e-6 && keys_sounding(&k) == 0,
+          "set to fade while a note plays out, the note dies away from then over the fade "
+          "length; set back while it does, it goes on dying away and the next note let go "
+          "plays out (within %.1g)", worst);
+
+    /* A key that stops playing is silenced, whatever notes let go do. */
+    keys_init(&k, rate);
+    memset(out, 0, sizeof out);
+    press(&k, s, ls, le, fade, ROOT, ROOT);
+    keys_mix(&k, out, held);
+    keys_note_drop(&k, ROOT);
+    keys_mix(&k, out + held, N - held);
+    int tail = 0;
+    for (int i = held; i < N; i++)
+        if (out[i] != 0)
+            tail = i + 1 - held;
+    CHECK(tail > k.release / 2 && tail <= k.release && keys_sounding(&k) == 0,
+          "a note that is dropped dies away over the fade length (%d ms) though notes let go "
+          "play out", tail * 1000 / rate);
+
+    /* The end fade is the engine's: a note that plays out, and a held one
+     * with looping off, have the last of the recording faded as the engine
+     * has it, on any key. On a tone that stops short, at full level. */
+    {
+        enum { FRAMES = 30000 };
+        static float tone[FRAMES];
+        for (int i = 0; i < FRAMES; i++)
+            tone[i] = (float)(0.5 * sin(2 * M_PI * 220.5 * i / rate + 1));
+        float own = max_step(tone, 0, FRAMES), last = fabsf(tone[FRAMES - 1]);
+        const int n = rate / 200;
+        Engine like;
+        engine_init(&like, tone, NULL, 1, FRAMES, rate);
+        engine_set_loop(&like, 20000, FRAMES - 3000);
+        engine_set_end_fade(&like, n);
+        static const int keys[] = {60, 67, 53};
+        for (int let_go = 0; let_go <= 1; let_go++) {
+            for (size_t q = 0; q < sizeof keys / sizeof *keys; q++) {
+                double ratio = note_ratio(keys[q], 60);
+                int down = (int)(45000 / ratio);
+                keys_init(&k, rate);
+                memset(out, 0, sizeof out);
+                keys_note_on(&k, &like, keys[q], ratio);
+                keys_mix(&k, out, down);
+                int64_t from = k.v[0].eng.pos;
+                if (let_go)
+                    keys_note_off(&k, keys[q]);
+                else
+                    keys_set_loop_on(&k, false);
+                keys_mix(&k, out + down, N - down);
+                float step = max_step(out, down - 100, N);
+                int rest = FRAMES - (int)from;
+                double worst = 0;
+                for (int i = 0; keys[q] == 60 && i < rest; i++) {
+                    int left = rest - i;
+                    double g = left <= n ? (double)left / (n + 1) : 1;
+                    worst = fmax(worst, fabs(out[down + i] - g * tone[from + i]));
+                }
+                int exact = keys[q] != 60 ||
+                            (!memcmp(out + down, tone + from, sizeof(float) * (size_t)(rest - n)) &&
+                             worst < 1e-7 && out[down + rest] == 0);
+                CHECK(last > 0.1f && from >= 20000 && from < FRAMES - 3000 && exact &&
+                      keys_sounding(&k) == 0 && step <= own * (ratio > 1 ? ratio : 1) * 1.1f,
+                      "a note that stops short at %.2f of full scale, %s %+d semitones from "
+                      "its root, ends without a click: the end fade takes its last %d frames "
+                      "down, and its largest step is %.4f, the note's %.4f", last,
+                      let_go ? "let go to play out" : "held with looping turned off",
+                      keys[q] - 60, n, step, own);
+            }
+        }
+        /* It can be changed under a note that is sounding. */
+        keys_init(&k, rate);
+        memset(out, 0, sizeof out);
+        keys_note_on(&k, &like, 60, 1);
+        keys_mix(&k, out, 45000);
+        int64_t from = k.v[0].eng.pos;
+        keys_set_end_fade(&k, 0);
+        keys_note_off(&k, 60);
+        keys_mix(&k, out + 45000, N - 45000);
+        int rest = FRAMES - (int)from;
+        CHECK(!memcmp(out + 45000, tone + from, sizeof(float) * (size_t)rest) &&
+              out[45000 + rest] == 0 && fabsf(out[45000 + rest - 1]) == last,
+              "with the end fade set to 0 under it, the note plays out to its last sample as "
+              "recorded, and stops there");
+    }
+
+    /* The tail: how much of the note a note let go plays. The root key
+     * plays that many frames of the recording from where it was, the last
+     * of them under the end fade, and is gone. */
+    static const struct { int tail, fade; } tails[] = {
+        {6615, 110}, {300, 110}, {4000, 6000}, {1, 110}, {50000, 110},
+    };
+    for (size_t q = 0; q < sizeof tails / sizeof *tails; q++) {
+        int tail = tails[q].tail, n = tails[q].fade;
+        Engine like;
+        play_loop(&like, s, ls, le, fade);
+        engine_set_end_fade(&like, n);
+        keys_init(&k, rate);
+        keys_set_tail(&k, tail);
+        memset(out, 0, sizeof out);
+        keys_note_on(&k, &like, ROOT, 1);
+        keys_mix(&k, out, held);
+        keys_note_off(&k, ROOT);
+        keys_mix(&k, out + held, N - held);
+        int played = tail > rest ? rest : tail, faded = n < played ? n : played;
+        double worst = 0;
+        for (int i = 0; i < played; i++) {
+            int left = played - i;
+            double g = left <= faded ? (double)left / (faded + 1) : 1;
+            worst = fmax(worst, fabs(out[held + i] - g * src[at + i]));
+        }
+        CHECK(worst < 1e-7 && out[held + played] == 0 && keys_sounding(&k) == 0 &&
+              !memcmp(out, ref, sizeof(float) * (size_t)held) &&
+              !memcmp(out + held, src + at, sizeof(float) * (size_t)(played - faded)) &&
+              (played < 2 || max_step(out, held - 100, N) <= natural),
+              "with a tail of %d frames and an end fade of %d the root key let go plays %d "
+              "frames more of the recording, the last %d fading out, and is gone%s", tail, n,
+              played, faded, tail > rest ? ": the recording ends first" : "");
+    }
+    /* With no tail at all the note stops as the engine is stopped. */
+    keys_init(&k, rate);
+    keys_set_tail(&k, 0);
+    memset(out, 0, sizeof out);
+    press(&k, s, ls, le, fade, ROOT, ROOT);
+    keys_mix(&k, out, held);
+    keys_note_off(&k, ROOT);
+    keys_mix(&k, out + held, N - held);
+    int stop = 0;
+    for (int i = held; i < N; i++)
+        if (out[i] != 0)
+            stop = i + 1 - held;
+    CHECK(stop > 0 && stop <= rate / 200 && keys_sounding(&k) == 0 &&
+          max_step(out, held - 100, N) <= natural,
+          "with a tail of 0 the note dies in the %d frames of the engine's short fade, "
+          "without a click", stop);
+
+    /* Other keys play the same frames of the note, at their speed: what
+     * the root key's engine plays when it is told to stop that many frames
+     * on from where the note is heard to be. */
+    for (size_t q = 0; q < sizeof keys / sizeof *keys; q++) {
+        int key = keys[q], tail = 6000, n = 1500;
+        double ratio = note_ratio(key, ROOT);
+        int down = (int)((double)(le + len / 2) / ratio);
+        Engine like;
+        play_loop(&like, s, ls, le, fade);
+        engine_set_end_fade(&like, n);
+        keys_init(&k, rate);
+        keys_set_tail(&k, tail);
+        memset(out, 0, sizeof out);
+        keys_note_on(&k, &like, key, ratio);
+        keys_mix(&k, out, down);
+        int heard = (int)floor(k.v[0].at); /* the frame of what the engine plays it is at */
+        Engine e = like;
+        engine_render(&e, ref, heard);
+        engine_end_in(&e, tail);
+        engine_render(&e, ref + heard, N - heard);
+        keys_note_off(&k, key);
+        keys_mix(&k, out + down, N - down);
+        double worst = 0, peak = 0;
+        int end = 0, n_out = (int)((heard + tail) / ratio) + 400;
+        for (int i = 0; i < n_out; i++) {
+            worst = fmax(worst, fabs(out[i] - stream_at(ref, N, i * ratio)));
+            peak = fmax(peak, fabs(out[i]));
+        }
+        for (int i = 0; i < N; i++)
+            if (fabsf(out[i]) > 1e-4f)
+                end = i + 1;
+        char name[8];
+        note_name(key, name, sizeof name);
+        CHECK(worst < 0.002 * peak && keys_sounding(&k) == 0 &&
+              abs(end - (int)((heard + tail) / ratio)) < 40 + (int)(60 / ratio),
+              "%s let go with a tail of %d frames plays those frames of the note, %+d "
+              "semitones: %.0f ms of sound after the key comes up, within %.4f%% of its peak",
+              name, tail, key - ROOT, (end - down) * 1000.0 / rate, 100 * worst / peak);
+    }
+
+    /* A note that is playing out keeps the tail it was let go with. */
+    keys_init(&k, rate);
+    keys_set_tail(&k, 5000);
+    memset(out, 0, sizeof out);
+    press(&k, s, ls, le, fade, ROOT, ROOT);
+    keys_mix(&k, out, held);
+    keys_note_off(&k, ROOT);
+    keys_set_tail(&k, 100);
+    keys_mix(&k, out + held, 3000);
+    keys_set_tail(&k, -1);
+    keys_mix(&k, out + held + 3000, N - held - 3000);
+    CHECK(!memcmp(out + held, src + at, sizeof(float) * 5000) && out[held + 5000] == 0 &&
+          keys_sounding(&k) == 0,
+          "a note that is playing out keeps the tail it was let go with when the tail is "
+          "set anew");
+
+    /* A key pressed again while its note is playing out starts the note
+     * afresh, from its attack: what was left of the first gives way to it,
+     * dying away in 10 ms, and the key plays the one note, as it did when
+     * first pressed. With all of the note for a tail, and with some. */
+    static const int again[] = {-1, 6615};
+    for (size_t q = 0; q < sizeof again / sizeof *again; q++) {
+        enum { INTO = 3000, END = 110 };
+        int tail = again[q], second = held + INTO;
+        Engine like;
+        play_loop(&like, s, ls, le, fade);
+        engine_set_end_fade(&like, END);
+        root_stream(s, ls, le, fade, ref, held);
+        keys_init(&k, rate);
+        keys_set_tail(&k, tail);
+        int n = k.cut;
+        memset(out, 0, sizeof out);
+        keys_note_on(&k, &like, ROOT, 1);
+        keys_mix(&k, out, held);
+        keys_note_off(&k, ROOT);
+        keys_mix(&k, out + held, INTO);
+        const Voice *old = keys_shown(&k);
+        int mid = keys_sounding(&k) == 1 && old && old->out && old->eng.playing;
+        keys_note_on(&k, &like, ROOT, 1);
+        const Voice *now = keys_newest(&k);
+        int struck = now && now != old && now == keys_shown(&k) && now->note == ROOT &&
+                     !now->out && now->eng.pos == 0 && now->eng.loop_on &&
+                     keys_sounding(&k) == 2 && old->on && !old->held && old->cut_len == n;
+        keys_mix(&k, out + second, n);
+        int alone = keys_sounding(&k) == 1 && keys_newest(&k) == now;
+        keys_mix(&k, out + second + n, held - n);
+        keys_note_off(&k, ROOT);
+        keys_mix(&k, out + second + held, N - second - held);
+        double worst = 0;
+        for (int i = 0; i < n; i++) {
+            double t = (double)(n - i) / n;
+            worst = fmax(worst, fabs(out[second + i] - (ref[i] + t * t * src[at + INTO + i])));
+        }
+        int played = tail < 0 ? rest : tail;
+        CHECK(mid && struck && k.limit == 1 &&
+              !memcmp(out, ref, sizeof(float) * (size_t)held) &&
+              !memcmp(out + held, src + at, sizeof(float) * INTO),
+              "a key pressed again %d frames into its tail of %d strikes its note anew, at "
+              "its attack and held in its loop, and the note that was playing out gives way",
+              INTO, played);
+        CHECK(worst < 1e-6 && alone &&
+              !memcmp(out + second + n, ref + n, sizeof(float) * (size_t)(held - n)),
+              "what was left of the first dies away under the attack in %d ms, and from "
+              "there the key plays the note from its start, sample for sample (within %.1g "
+              "while both sound)", (n * 1000 + rate / 2) / rate, worst);
+        CHECK(max_step(out, second - 100, second + 2 * n) <= natural,
+              "nothing clicks where the note starts again: the largest step is %.4f, in the "
+              "note %.4f", max_step(out, second - 100, second + 2 * n), natural);
+        CHECK(!memcmp(out + second + held, src + at, sizeof(float) * (size_t)(played - END)) &&
+              fabsf(out[second + held + played - 1]) <= fabsf(src[at + played - 1]) / END &&
+              out[second + held + played] == 0 && keys_sounding(&k) == 0,
+              "let go again, it plays out afresh from where it then is: %d frames of the "
+              "recording, and is gone", played);
+    }
+
+    /* On other keys as well: what is heard is the first note dying away
+     * and the second on its own. */
+    for (size_t q = 0; q < sizeof keys / sizeof *keys; q++) {
+        int key = keys[q];
+        double ratio = note_ratio(key, ROOT);
+        int down = (int)((double)(le + len / 2) / ratio), second = down + 2000;
+        keys_init(&one, rate);
+        memset(ref, 0, sizeof ref);
+        press(&one, s, ls, le, fade, key, ROOT);
+        keys_mix(&one, ref, down);
+        keys_note_off(&one, key);
+        keys_mix(&one, ref + down, N - down);
+        keys_init(&one, rate);
+        memset(solo, 0, sizeof solo);
+        press(&one, s, ls, le, fade, key, ROOT);
+        keys_mix(&one, solo + second, N - second);
+        keys_init(&k, rate);
+        memset(out, 0, sizeof out);
+        press(&k, s, ls, le, fade, key, ROOT);
+        keys_mix(&k, out, down);
+        keys_note_off(&k, key);
+        keys_mix(&k, out + down, 2000);
+        press(&k, s, ls, le, fade, key, ROOT);
+        keys_mix(&k, out + second, N - second);
+        int n = k.cut;
+        double worst = 0, was = 0;
+        for (int i = 0; i < n; i++) {
+            double t = (double)(n - i) / n;
+            worst = fmax(worst, fabs(out[second + i] - (t * t * ref[second + i] + solo[second + i])));
+            was = fmax(was, fabs(ref[second + i]));
+        }
+        char name[8];
+        note_name(key, name, sizeof name);
+        CHECK(was > 0.05 && worst < 1e-6 && k.limit == 1 && keys_sounding(&k) == 1 &&
+              keys_newest(&k) && !memcmp(out, ref, sizeof(float) * (size_t)second) &&
+              !memcmp(out + second + n, solo + second + n,
+                      sizeof(float) * (size_t)(N - second - n)),
+              "%s pressed again while it plays out, %+d semitones from the root, starts "
+              "afresh as well: the first note dies away in %d ms and the second is the key "
+              "played on its own (within %.1g)", name, key - ROOT, (n * 1000 + rate / 2) / rate,
+              worst);
+    }
+
+    /* It is the note of that key that gives way, and only one that is
+     * playing out: other keys play out under it, a note that is dying away
+     * goes on doing so, and no other note has to make room. */
+    {
+        keys_init(&k, rate);
+        for (int i = 0; i < KEYS_VOICES; i++)
+            press(&k, s, ls, le, fade, 48 + i, ROOT);
+        keys_note_off(&k, 50);
+        keys_note_off(&k, 53);
+        press(&k, s, ls, le, fade, 50, ROOT);
+        int cut = 0, held_n = 0, out_n = 0, wrong = 0;
+        for (int i = 0; i < KEYS_SLOTS; i++) {
+            const Voice *v = &k.v[i];
+            if (!v->on)
+                continue;
+            if (v->cut_len)
+                cut++, wrong += v->note != 50 || v->held;
+            else if (v->held)
+                held_n++;
+            else
+                out_n += v->out && v->note == 53;
+        }
+        CHECK(cut == 1 && !wrong && held_n == KEYS_VOICES - 1 && out_n == 1 &&
+              keys_newest(&k)->note == 50 && keys_sounding(&k) == KEYS_VOICES + 1,
+              "with %d notes sounding, a key pressed again while it plays out takes the "
+              "place of its own note: the other keys go on, held or playing out",
+              KEYS_VOICES);
+
+        int cuts[3] = {0, 0, 0};
+        for (int way = 0; way < 3; way++) {
+            keys_init(&k, rate);
+            memset(out, 0, sizeof out);
+            if (way == 0)
+                keys_set_release(&k, KEYS_FADE, 2000);
+            press(&k, s, ls, le, fade, ROOT, ROOT);
+            keys_mix(&k, out, held);
+            if (way == 2) {
+                keys_set_release(&k, KEYS_PLAY_OUT, 2000);
+                keys_note_drop(&k, ROOT);
+            } else {
+                keys_note_off(&k, ROOT);
+            }
+            if (way == 1)
+                keys_set_release(&k, KEYS_FADE, 2000);
+            keys_mix(&k, out + held, 500);
+            press(&k, s, ls, le, fade, ROOT, ROOT);
+            for (int i = 0; i < KEYS_SLOTS; i++)
+                cuts[way] += k.v[i].on && k.v[i].cut_len;
+            keys_mix(&k, out + held + 500, 1000);
+            cuts[way] += keys_sounding(&k) != 2;
+            keys_mix(&k, out + held + 1500, 1000);
+            cuts[way] += keys_sounding(&k) != 1;
+        }
+        CHECK(!cuts[0] && !cuts[1] && !cuts[2],
+              "a note that is dying away over the fade length, let go on Fade, faded as it "
+              "played out or dropped, goes on doing so under its key pressed again");
+
+        /* Struck over and over, faster than a note can give way. */
+        keys_init(&k, rate);
+        memset(out, 0, sizeof out);
+        for (int i = 0; i < 3 * KEYS_SLOTS; i++) {
+            press(&k, s, ls, le, fade, ROOT, ROOT);
+            keys_mix(&k, out + 3 * i, 3);
+            keys_note_off(&k, ROOT);
+        }
+        press(&k, s, ls, le, fade, ROOT, ROOT);
+        int live = 0;
+        for (int i = 0; i < KEYS_SLOTS; i++)
+            live += k.v[i].on && !k.v[i].cut_len;
+        keys_mix(&k, out, k.cut);
+        CHECK(live == 1 && keys_sounding(&k) == 1 && keys_newest(&k) &&
+              keys_newest(&k)->eng.pos == k.cut,
+              "a key struck over and over leaves the one note sounding, the last");
+    }
+
+    /* A note that gives way to a newer one dies away in 10 ms rather than
+     * being cut off; the first to give way is the one let go longest ago,
+     * and with none let go the one pressed longest ago. Told on a quiet
+     * copy of the reed, so that seventeen of them stay within full scale. */
+    {
+        static float quiet[44100];
+        Sample z = *s;
+        for (int i = 0; i < frames; i++)
+            quiet[i] = 0.04f * src[i];
+        z.ch[0] = z.mix = quiet;
+        enum { T = 30000, M = 34000 };
+        static float sum[M];
+        keys_init(&k, rate);
+        memset(out, 0, sizeof out);
+        memset(sum, 0, sizeof sum);
+        for (int i = 0; i < KEYS_VOICES; i++)
+            press(&k, &z, ls, le, fade, 48 + i, ROOT);
+        keys_mix(&k, out, T - 6000);
+        keys_note_off(&k, 53);
+        keys_mix(&k, out + T - 6000, 3000);
+        keys_note_off(&k, 50);
+        keys_mix(&k, out + T - 3000, 3000);
+        press(&k, &z, ls, le, fade, 70, ROOT);
+        int n = k.cut, first = -1, count = 0;
+        for (int i = 0; i < KEYS_SLOTS; i++) {
+            if (k.v[i].on && k.v[i].cut_len) {
+                first = k.v[i].note;
+                count++;
+            }
+        }
+        int sounding = keys_sounding(&k);
+        keys_mix(&k, out + T, M - T);
+        /* Every other note on its own, and the one that gave way. */
+        for (int i = 0; i <= KEYS_VOICES; i++) {
+            int key = i < KEYS_VOICES ? 48 + i : 70;
+            keys_init(&one, rate);
+            memset(solo, 0, sizeof solo);
+            press(&one, &z, ls, le, fade, key, ROOT);
+            int start = key == 70 ? T : 0;
+            if (key == 53 || key == 50) {
+                int let = key == 53 ? T - 6000 : T - 3000;
+                keys_mix(&one, solo, let);
+                keys_note_off(&one, key);
+                keys_mix(&one, solo + let, M - let);
+            } else {
+                keys_mix(&one, solo + start, M - start);
+            }
+            for (int j = 0; j < M; j++) {
+                double t = key != 53 || j < T ? 1 : j < T + n ? (double)(T + n - j) / n : 0;
+                sum[j] += (float)(t * t * solo[j]);
+            }
+        }
+        double worst = 0, peak = 0;
+        for (int j = 0; j < M; j++) {
+            worst = fmax(worst, fabs(out[j] - sum[j]));
+            peak = fmax(peak, fabs(out[j]));
+        }
+        CHECK(sounding == KEYS_VOICES + 1 && count == 1 && first == 53 && peak < 1 &&
+              worst < 2e-5 && keys_sounding(&k) == KEYS_VOICES,
+              "with %d notes sounding a new one has the note let go longest ago give way: it "
+              "dies away in %d ms, and the rest go on as they were (within %.1g)", KEYS_VOICES,
+              n * 1000 / rate, worst);
+        press(&k, &z, ls, le, fade, 71, ROOT);
+        press(&k, &z, ls, le, fade, 72, ROOT);
+        int second = 0, third = 0;
+        for (int i = 0; i < KEYS_SLOTS; i++) {
+            second += k.v[i].on && k.v[i].cut_len && k.v[i].note == 50;
+            third += k.v[i].on && k.v[i].cut_len && k.v[i].note == 48 && !k.v[i].held;
+        }
+        CHECK(second == 1 && third == 1 && keys_newest(&k)->note == 72,
+              "then the other note that was let go, and then the key pressed longest ago");
+        /* Past the spare voices too, the newest notes sound. */
+        for (int i = 0; i < 2 * KEYS_SLOTS; i++)
+            press(&k, &z, ls, le, fade, 80 + i, ROOT);
+        memset(out, 0, sizeof out);
+        keys_mix(&k, out, 2 * n);
+        int newest = 0;
+        for (int i = 0; i < KEYS_SLOTS; i++)
+            newest += k.v[i].on && k.v[i].note >= 80 + 2 * KEYS_SLOTS - KEYS_VOICES;
+        CHECK(keys_sounding(&k) == KEYS_VOICES && newest == KEYS_VOICES,
+              "however many keys are pressed at once, the newest %d sound", KEYS_VOICES);
+    }
 }
 
 /* Played above the root, what the note holds too high to be played at the
@@ -2643,7 +3564,9 @@ int main(int argc, char **argv)
         test_pitch(s);
         test_slid_note(s);
         test_shortened_note(s);
+        test_end_fade(s);
         test_keys(s);
+        test_keys_release(s);
         test_keys_shortened(s);
         test_save(s, argv[1]);
     }

@@ -24,6 +24,11 @@
 #define FADE_DEFAULT_MS 20.0
 #define FADE_MAX_MS 5000.0
 #define FADE_BAR 5.0
+#define END_DEFAULT_MS 5.0
+#define RELEASE_DEFAULT_MS 60.0
+#define RELEASE_MIN_MS 1.0
+#define RELEASE_MAX_MS 5000.0
+#define TAIL_STEP_MS 10.0
 
 #define DRAG_START_PX 4.0
 #define NUDGE_READOUT_MS 3000
@@ -40,6 +45,9 @@
 #define TYPED_KEYS "zxcvbnm,./asdfghjkl;'qwertyuiop[]1234567890-="
 #define TYPED_MAX 24
 enum { HELD_MOUSE = 1, HELD_TYPED = 2 };
+/* What the note whose playhead is shown is doing: held by its key, or let
+ * go and playing out through the rest of the note, or let go and dying away. */
+enum { NOTE_HELD, NOTE_OUT, NOTE_DYING };
 
 /* What can be moved: either marker, or the whole loop at the length it has. */
 enum { MARK_NONE = -1, MARK_START = 0, MARK_END = 1, MARK_LOOP = 2 };
@@ -65,11 +73,12 @@ static const Color C_KEY_DIM_BLACK = {0.170, 0.182, 0.212}; /* a black key that 
 typedef struct {
     GtkWidget *win, *wave, *overview, *seam;
     GtkWidget *save_btn, *play_btn, *play_img, *play_lbl, *loop_btn, *snap_btn;
-    GtkWidget *fade_spin, *fade_note;
+    GtkWidget *fade_spin, *fade_note, *end_spin;
     GtkWidget *stepping; /* the box whose - or + is held down, without typing in it */
     GtkWidget *keys_box, *keyboard, *root_spin, *low_spin, *high_spin, *keys_note;
+    GtkWidget *release_out, *release_fade, *release_title, *release_spin;
     GtkWidget *zoom_in_btn, *zoom_out_btn, *fit_btn, *zoom_loop_btn;
-    GtkWidget *info, *loop_label, *pos_label, *audio_label;
+    GtkWidget *info, *loop_label, *pos_label, *audio_box, *audio_label;
 
     Sample *smp;
     Engine eng;
@@ -78,6 +87,7 @@ typedef struct {
 
     int64_t loop_s, loop_e; /* loop plays frames [loop_s, loop_e) */
     double fade_ms;         /* loop fade asked for; the loop may allow less */
+    double end_ms;          /* end fade: how long the end of the recording takes to fade out */
     int64_t fade_lag;       /* how far the two sides of that fade are out of step, in frames */
     double fade_like;       /* how alike they are once the fade has them in step, 0 to 1 */
     double match;           /* how well the loop end lines up with the start; see match_span */
@@ -88,6 +98,9 @@ typedef struct {
     gboolean ui_playing;
     int64_t play_pos;  /* playhead as last read from the engine */
     int64_t play_wrap; /* where the pass being played comes round into the loop */
+    gboolean play_looping; /* it will: the note is held in its loop */
+    int64_t play_end;  /* where the note being played stops, short of the end of the recording */
+    int64_t play_end_fade; /* how much of it before there the end fade fades */
     int64_t play_fade; /* length of the fade that pass is in, 0 when it is not fading */
     int64_t play_into; /* the place in the loop that fade is blending into */
     int64_t play_lag;  /* how far the two sides of that fade are out of step */
@@ -108,6 +121,11 @@ typedef struct {
     gboolean mouse_down; /* the mouse is pressing keys */
     int mouse_note;      /* the key under it, or -1 */
     int key_note;        /* the key whose note the playhead shows, or -1 */
+    int key_phase;       /* what that note is doing: NOTE_HELD, NOTE_OUT, NOTE_DYING */
+    gboolean release_fades; /* a note let go dies away, rather than playing out */
+    double release_ms;      /* over this long */
+    gboolean tail_all;      /* one that plays out plays all the rest of the note */
+    double tail_ms;         /* or else this much of it */
 
     double view_start; /* frame at the left edge of the waveform */
     double spp;        /* frames per pixel */
@@ -230,6 +248,12 @@ static int64_t fade_frames(const App *a)
     return engine_fade_len(fade_want(a), a->loop_s, a->loop_e);
 }
 
+/* The end fade in frames. */
+static int64_t end_want(const App *a)
+{
+    return (int64_t)llround(a->end_ms * a->smp->rate / 1000.0);
+}
+
 /* Reads where the pass being played is; call with the audio locked. */
 /* The stretch the match figure is taken over: what leads up to the loop end
  * against what leads up to the loop start, for as long as the fade blends the
@@ -267,14 +291,42 @@ static void pitch_text(const App *a, char *buf, size_t n)
 }
 
 /* The note whose playhead is shown: the one from the key pressed last that
- * is still down, and when no key is, the one Play plays. */
+ * is still down; when no key is, the one let go last that is still playing
+ * out or dying away; and when there is none, the one Play plays. */
 static const Engine *shown_engine(const App *a)
 {
-    const Voice *v = keys_newest(&a->keys);
+    const Voice *v = keys_shown(&a->keys);
     return v ? &v->eng : &a->eng;
 }
 
-/* TRUE while there is a playhead to show: Play is on, or a key is down. */
+static int voice_phase(const Voice *v)
+{
+    return v->held ? NOTE_HELD : v->rel_len ? NOTE_DYING : NOTE_OUT;
+}
+
+/* How long a note let go takes to die away, when it does, in frames. */
+static int release_frames(const App *a)
+{
+    return (int)llround(a->release_ms * a->smp->rate / 1000.0);
+}
+
+/* The longest tail the box holds, which stands for all of the note: the
+ * length of the note, rounded up to a step of the box. */
+static double tail_max_ms(const App *a)
+{
+    double ms = a->smp ? a->smp->frames * 1000.0 / a->smp->rate : 60000;
+    return MAX(ceil(ms / TAIL_STEP_MS), 1) * TAIL_STEP_MS;
+}
+
+/* How much of the note a note let go to play out plays, in frames; below 0
+ * for all of it. */
+static int64_t tail_frames(const App *a)
+{
+    return a->tail_all ? -1 : (int64_t)llround(a->tail_ms * a->smp->rate / 1000.0);
+}
+
+/* TRUE while there is a playhead to show: Play is on, or a key is down, or
+ * the note of a key that was let go is still sounding. */
 static gboolean head_moving(const App *a)
 {
     return a->ui_playing || a->key_note >= 0;
@@ -285,6 +337,9 @@ static void read_pass(App *a)
     const Engine *e = shown_engine(a);
     gboolean fading = e->playing && e->xf_len && !e->xf_dying;
     a->play_wrap = e->wrap_at;
+    a->play_looping = e->loop_on;
+    a->play_end = e->playing ? e->end_at : e->frames;
+    a->play_end_fade = e->end_on ? e->end_span - 1 : MIN(e->end_fade, e->end_at - e->pos);
     a->play_fade = fading ? e->xf_len : 0;
     a->play_into = fading ? e->xf_pos + e->xf_len - e->xf_k : 0;
     a->play_lag = fading ? e->xf_lag : 0;
@@ -507,7 +562,9 @@ static void update_pos_label(App *a, int64_t pos)
     if (a->key_note >= 0) {
         char name[8];
         note_name(a->key_note, name, sizeof name);
-        g_snprintf(what, sizeof what, "Playing %s", name);
+        g_snprintf(what, sizeof what, "%s %s",
+                   a->key_phase == NOTE_HELD ? "Playing"
+                   : a->key_phase == NOTE_OUT ? "Playing out" : "Fading", name);
     } else if (a->ui_playing) {
         g_strlcpy(what, "Playing", sizeof what);
     }
@@ -705,9 +762,11 @@ static void set_playing(App *a, gboolean on)
         engine_stop(&a->eng);
     audio_unlock(a);
     sync_play_ui(a, on);
-    if (a->key_note < 0) { /* or the playhead is with the key that is down */
+    if (a->key_note < 0) { /* or the playhead is with the note of a key */
         a->play_pos = a->cursor;
         a->play_wrap = a->loop_e;
+        a->play_looping = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn));
+        a->play_end = a->smp->frames;
         a->play_fade = 0;
         update_pos_label(a, a->cursor);
     }
@@ -724,6 +783,8 @@ static void set_cursor_pos(App *a, int64_t pos)
     if (a->key_note < 0) {
         a->play_pos = a->cursor;
         a->play_wrap = a->loop_e;
+        a->play_looping = gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn));
+        a->play_end = a->smp->frames;
         a->play_fade = 0;
     }
     if (!head_moving(a))
@@ -741,8 +802,8 @@ static gboolean on_tick(GtkWidget *w, GdkFrameClock *clock, gpointer ud)
 
     audio_lock(a);
     gboolean playing = a->eng.playing;
-    const Voice *key = keys_newest(&a->keys);
-    int note = key ? key->note : -1;
+    const Voice *key = keys_shown(&a->keys);
+    int note = key ? key->note : -1, phase = key ? voice_phase(key) : NOTE_HELD;
     int64_t pos = shown_engine(a)->pos;
     read_pass(a);
     audio_unlock(a);
@@ -768,9 +829,10 @@ static gboolean on_tick(GtkWidget *w, GdkFrameClock *clock, gpointer ud)
         }
     }
 
-    if (playing != a->ui_playing || note != a->key_note) {
+    if (playing != a->ui_playing || note != a->key_note || phase != a->key_phase) {
         sync_play_ui(a, playing);
         a->key_note = note;
+        a->key_phase = phase;
         update_pos_label(a, moving ? pos : a->cursor);
         queue_all(a);
     }
@@ -1090,14 +1152,51 @@ static void draw_fade(App *a, cairo_t *cr, double top, double h, int W, int64_t 
     cairo_restore(cr);
 }
 
+/* Where the end fade lies: the last of the recording, which is faded out
+ * when the playhead runs on to the end rather than coming round. */
+static void draw_end_fade(App *a, cairo_t *cr, double top, double h, int W, int64_t end,
+                          int64_t n, const char *name)
+{
+    if (n <= 0)
+        return;
+    double x1 = s2x(a, end), x0 = MIN(s2x(a, end - n), x1 - 2);
+    double v0 = CLAMP(x0, -8, W + 8), v1 = CLAMP(x1, -8, W + 8);
+    if (v1 <= v0)
+        return;
+    cairo_save(cr);
+    cairo_rectangle(cr, 0, top, W, h);
+    cairo_clip(cr);
+    set_color(cr, C_TEXT, 0.16);
+    cairo_rectangle(cr, v0, top, v1 - v0, h);
+    cairo_fill(cr);
+    /* The level, from full to nothing. */
+    set_color(cr, C_TEXT_HI, 0.8);
+    cairo_set_line_width(cr, 1.5);
+    cairo_move_to(cr, v0, top + h * (v0 - x0) / (x1 - x0));
+    cairo_line_to(cr, v1, top + h * (v1 - x0) / (x1 - x0));
+    cairo_stroke(cr);
+    PangoLayout *l = text_layout(a->wave, name, 0.82, FALSE);
+    int tw, th;
+    pango_layout_get_pixel_size(l, &tw, &th);
+    double l0 = MAX(v0, 0), l1 = MIN(v1, W);
+    if (l1 - l0 >= tw + 12) {
+        set_color(cr, C_TEXT_HI, 1);
+        cairo_move_to(cr, floor((l0 + l1 - tw) / 2), top + h - th - 4);
+        pango_cairo_show_layout(cr, l);
+    }
+    g_object_unref(l);
+    cairo_restore(cr);
+}
+
 /* TRUE while the pass being played is heading for a wrap somewhere other than
  * the end marker: the marker was taken back from under the playhead, which
  * is coming round into the loop a fade further on, or was moved once the
- * pass had begun to fade. */
+ * pass had begun to fade. A note that has been let go to play out is not
+ * heading for one. */
 static gboolean pass_finishing(const App *a)
 {
     return head_moving(a) && a->play_wrap != a->loop_e && a->play_pos < a->play_wrap &&
-           gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn));
+           a->play_looping && gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn));
 }
 
 /* A dashed line where that pass will come round. */
@@ -1253,6 +1352,20 @@ static gboolean wave_draw(GtkWidget *w, cairo_t *cr, App *a)
     /* Where the loop blends as it is set, and, fainter, where the pass being
      * played is blending if that is somewhere else. */
     int64_t fade = fade_frames(a);
+    draw_end_fade(a, cr, top, h, W, a->smp->frames, MIN(end_want(a), a->smp->frames), "end fade");
+    /* Where the tail of the note being played ends, when that is short of
+     * the end of the recording: a line there, and its end fade before it. */
+    if (head_moving(a) && a->play_end < a->smp->frames) {
+        double x = floor(s2x(a, a->play_end)) + 0.5;
+        draw_end_fade(a, cr, top, h, W, a->play_end, a->play_end_fade, "fade");
+        set_color(cr, C_TEXT_HI, 0.9);
+        cairo_set_line_width(cr, 1);
+        cairo_move_to(cr, x, top);
+        cairo_line_to(cr, x, H);
+        cairo_stroke(cr);
+        set_color(cr, C_TEXT_HI, 1);
+        draw_text(w, cr, "tail ends", x - 5, top + 4, 1, 0, 0.82, FALSE);
+    }
     draw_fade(a, cr, top, h, W, a->loop_e, a->loop_s, fade, a->fade_lag, a->fade_like, 1);
     if (head_moving(a) && a->play_fade &&
         (a->play_wrap != a->loop_e || a->play_into != a->loop_s || a->play_fade > fade))
@@ -1528,6 +1641,7 @@ static gboolean box_typing(App *a, GtkWidget *box)
 }
 
 static gboolean fade_typing(App *a) { return box_typing(a, a->fade_spin); }
+static gboolean end_typing(App *a) { return box_typing(a, a->end_spin); }
 
 /* The box a note is being typed into, the root or the low or high key, or
  * NULL. */
@@ -1545,7 +1659,12 @@ static void box_unfocus(App *a, GtkWidget *box)
     gtk_editable_select_region(GTK_EDITABLE(box), 0, 0);
 }
 
-static void fade_unfocus(App *a) { box_unfocus(a, a->fade_spin); }
+/* The loop fade box and the end fade box. */
+static void fade_unfocus(App *a)
+{
+    box_unfocus(a, a->fade_spin);
+    box_unfocus(a, a->end_spin);
+}
 
 /* Ends typing in the fade box, taking what was typed as the fade or putting
  * back the fade there was. */
@@ -1560,7 +1679,195 @@ static void fade_done(App *a, gboolean keep)
         gtk_entry_set_text(GTK_ENTRY(a->fade_spin), text);
         g_free(text);
     }
-    fade_unfocus(a);
+    box_unfocus(a, a->fade_spin);
+}
+
+/* ---------- end fade ---------- */
+
+static void on_end_changed(GtkSpinButton *sb, App *a)
+{
+    a->end_ms = gtk_spin_button_get_value(sb);
+    if (!a->smp)
+        return;
+    audio_lock(a);
+    engine_set_end_fade(&a->eng, end_want(a));
+    keys_set_end_fade(&a->keys, end_want(a));
+    audio_unlock(a);
+    gtk_widget_queue_draw(a->wave);
+}
+
+/* Ends typing in the end fade box, taking what was typed as the end fade or
+ * putting back the one there was. */
+static void end_done(App *a, gboolean keep)
+{
+    if (!end_typing(a))
+        return;
+    if (keep) {
+        gtk_spin_button_update(GTK_SPIN_BUTTON(a->end_spin));
+    } else {
+        char *text = g_strdup_printf("%.1f", a->end_ms);
+        gtk_entry_set_text(GTK_ENTRY(a->end_spin), text);
+        g_free(text);
+    }
+    box_unfocus(a, a->end_spin);
+}
+
+static gboolean end_scroll(GtkWidget *w, GdkEventScroll *ev, App *a)
+{
+    double dx, dy;
+    if (end_typing(a))
+        return FALSE;
+    scroll_deltas(ev, &dx, &dy);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(w), a->end_ms - dy);
+    return TRUE;
+}
+
+/* ---------- release ---------- */
+
+/* Has the notes do, once their keys are let go, what is set beside the
+ * keyboard. */
+static void apply_release(App *a)
+{
+    if (!a->smp)
+        return;
+    audio_lock(a);
+    keys_set_release(&a->keys, a->release_fades ? KEYS_FADE : KEYS_PLAY_OUT, release_frames(a));
+    keys_set_tail(&a->keys, tail_frames(a));
+    audio_unlock(a);
+}
+
+static void on_release_changed(GtkSpinButton *sb, App *a);
+
+/* The one box under the switch holds the length that goes with what the
+ * switch is on: how much of the note plays out, or how long the fade takes.
+ * Each keeps its own figure. */
+static void release_box_sync(App *a)
+{
+    static const char *const tail_tip =
+        "The tail: how much of the note plays on once its key is let go, in milliseconds of "
+        "the recording, when Release is set to Play out. The note leaves its loop, plays "
+        "that much further from where the playhead is, and stops there, or at the end of "
+        "the recording if that comes first; the End fade, set beside Loop, ends there. To "
+        "fade over the whole tail, make the End fade as long. \"all\" plays all the rest of "
+        "the note. Use \u2212 and +, scroll, or click the number and type one, then Enter "
+        "(Esc puts the old one back); a number as long as the note or longer is all of it. "
+        "It is used for the notes let go from then on. On a key above the root the same "
+        "stretch of the note is over sooner, as the note is";
+    static const char *const fade_tip =
+        "The fade length: how long a note takes to die away once its key is let go, in "
+        "milliseconds, when Release is set to Fade. Use \u2212 and +, scroll, or click the "
+        "number and type one, then Enter (Esc puts the old one back). It is used for the "
+        "notes let go from then on";
+    GtkSpinButton *sb = GTK_SPIN_BUTTON(a->release_spin);
+    double max = tail_max_ms(a);
+    g_signal_handlers_block_by_func(sb, on_release_changed, a);
+    if (a->release_fades) {
+        gtk_spin_button_set_range(sb, RELEASE_MIN_MS, RELEASE_MAX_MS);
+        gtk_spin_button_set_increments(sb, 1, 10);
+        gtk_spin_button_set_value(sb, a->release_ms);
+    } else {
+        if (a->tail_all || a->tail_ms >= max) {
+            a->tail_all = TRUE;
+            a->tail_ms = max;
+        }
+        gtk_spin_button_set_range(sb, 0, max);
+        gtk_spin_button_set_increments(sb, TAIL_STEP_MS, 10 * TAIL_STEP_MS);
+        gtk_spin_button_set_value(sb, a->tail_ms);
+    }
+    g_signal_handlers_unblock_by_func(sb, on_release_changed, a);
+    gtk_spin_button_update(sb); /* the same figure can read otherwise: 2000, or all */
+    gtk_label_set_markup(GTK_LABEL(a->release_title),
+                         a->release_fades ? "<b>Fade (ms)</b>" : "<b>Tail (ms)</b>");
+    gtk_widget_set_tooltip_text(a->release_title, a->release_fades ? fade_tip : tail_tip);
+    gtk_widget_set_tooltip_text(a->release_spin, a->release_fades ? fade_tip : tail_tip);
+}
+
+static void on_release_toggled(GtkToggleButton *b, App *a)
+{
+    a->release_fades = gtk_toggle_button_get_active(b);
+    release_box_sync(a);
+    apply_release(a);
+}
+
+static void on_release_changed(GtkSpinButton *sb, App *a)
+{
+    double v = gtk_spin_button_get_value(sb);
+    if (a->release_fades) {
+        a->release_ms = v;
+    } else {
+        a->tail_ms = v;
+        a->tail_all = v >= tail_max_ms(a);
+    }
+    apply_release(a);
+}
+
+/* What the box reads for a figure: whole milliseconds, and "all" for a tail
+ * as long as the note. */
+static void release_box_text(const App *a, double v, char *buf, size_t n)
+{
+    if (!a->release_fades && v >= tail_max_ms(a))
+        g_strlcpy(buf, "all", n);
+    else
+        g_snprintf(buf, n, "%.0f", v);
+}
+
+static gboolean release_box_output(GtkSpinButton *sb, App *a)
+{
+    char text[24];
+    release_box_text(a, gtk_spin_button_get_value(sb), text, sizeof text);
+    if (strcmp(text, gtk_entry_get_text(GTK_ENTRY(sb))))
+        gtk_entry_set_text(GTK_ENTRY(sb), text);
+    return TRUE;
+}
+
+/* It takes a number of milliseconds; one past either end of what the box
+ * holds is taken as that end, so that a tail longer than the note is all of
+ * it. */
+static gint release_box_input(GtkSpinButton *sb, gdouble *value, App *a)
+{
+    char text[32], *end;
+    g_strlcpy(text, gtk_entry_get_text(GTK_ENTRY(sb)), sizeof text);
+    g_strstrip(text);
+    double lo, hi, v = g_strtod(text, &end);
+    gtk_spin_button_get_range(sb, &lo, &hi);
+    if (!a->release_fades && !g_ascii_strcasecmp(text, "all"))
+        v = hi;
+    else if (end == text || *end || !isfinite(v))
+        return GTK_INPUT_ERROR;
+    *value = CLAMP(round(v), lo, hi);
+    return TRUE;
+}
+
+static gboolean release_typing(App *a) { return box_typing(a, a->release_spin); }
+
+/* Ends typing in the box, taking what was typed as the length or putting
+ * back the one there was. */
+static void release_done(App *a, gboolean keep)
+{
+    if (!release_typing(a))
+        return;
+    if (keep) {
+        gtk_spin_button_update(GTK_SPIN_BUTTON(a->release_spin));
+    } else {
+        char text[24];
+        release_box_text(a, gtk_spin_button_get_value(GTK_SPIN_BUTTON(a->release_spin)), text,
+                         sizeof text);
+        gtk_entry_set_text(GTK_ENTRY(a->release_spin), text);
+    }
+    box_unfocus(a, a->release_spin);
+}
+
+static gboolean release_scroll(GtkWidget *w, GdkEventScroll *ev, App *a)
+{
+    double dx, dy, step;
+    if (release_typing(a))
+        return FALSE;
+    scroll_deltas(ev, &dx, &dy);
+    gtk_spin_button_get_increments(GTK_SPIN_BUTTON(w), &step, NULL);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(w),
+                              gtk_spin_button_get_value(GTK_SPIN_BUTTON(w)) -
+                                  step * (dy > 0 ? 1 : dy < 0 ? -1 : 0));
+    return TRUE;
 }
 
 /* Stepping a box with its buttons or the scroll wheel is not typing in it:
@@ -1588,11 +1895,13 @@ static gboolean fade_unfocus_idle(gpointer ud)
     return G_SOURCE_REMOVE;
 }
 
+/* The boxes beside the keyboard. */
 static void note_boxes_unfocus(App *a)
 {
     box_unfocus(a, a->root_spin);
     box_unfocus(a, a->low_spin);
     box_unfocus(a, a->high_spin);
+    box_unfocus(a, a->release_spin);
 }
 
 static gboolean notes_unfocus_idle(gpointer ud)
@@ -1606,7 +1915,8 @@ static gboolean box_release(GtkWidget *w, GdkEventButton *ev, App *a)
     if (a->stepping == w) {
         a->stepping = NULL;
         /* Once the box has dealt with the release. */
-        g_idle_add(w == a->fade_spin ? fade_unfocus_idle : notes_unfocus_idle, a);
+        g_idle_add(w == a->fade_spin || w == a->end_spin ? fade_unfocus_idle
+                                                          : notes_unfocus_idle, a);
     }
     return FALSE;
 }
@@ -1737,7 +2047,7 @@ static void set_bounds(App *a, int low, int high, gboolean by_user)
             continue;
         a->held[n] = 0;
         audio_lock(a);
-        keys_note_off(&a->keys, n);
+        keys_note_drop(&a->keys, n); /* silent, not let go to play out */
         audio_unlock(a);
     }
 
@@ -1821,7 +2131,9 @@ static gboolean note_box_scroll(GtkWidget *w, GdkEventScroll *ev, App *a)
 static void boxes_done(App *a)
 {
     fade_done(a, TRUE);
+    end_done(a, TRUE);
     note_box_done(a, TRUE);
+    release_done(a, TRUE);
 }
 
 /* ---------- the keyboard ---------- */
@@ -1883,7 +2195,9 @@ static char key_hint(const App *a, int note)
 
 /* Presses a key: the note sounds from its attack at the pitch of that key,
  * and holds in its loop for as long as anything holds the key down. A key
- * that is down already is not struck again. */
+ * that is down already is not struck again; one pressed again while its note
+ * is playing out starts the note afresh. Let go, the note plays out or
+ * dies away, as the release is set. */
 static void note_press(App *a, int note, int by)
 {
     int lo, hi;
@@ -2438,7 +2752,11 @@ static void open_path(App *a, const char *path)
     engine_set_loop(&a->eng, a->loop_s, a->loop_e);
     engine_set_loop_on(&a->eng, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn)));
     engine_set_fade(&a->eng, fade_want(a));
+    engine_set_end_fade(&a->eng, end_want(a));
     keys_init(&a->keys, s->rate);
+    release_box_sync(a); /* a tail is as long as this note at most */
+    keys_set_release(&a->keys, a->release_fades ? KEYS_FADE : KEYS_PLAY_OUT, release_frames(a));
+    keys_set_tail(&a->keys, tail_frames(a));
     a->play_fade = 0;
 
     /* The key the file says the note was recorded at; or the key nearest to
@@ -2451,8 +2769,8 @@ static void open_path(App *a, const char *path)
     set_bounds(a, s->has_keys ? s->key_low : NOTE_MIN, s->has_keys ? s->key_high : NOTE_MAX, FALSE);
     audio_open(a);
     gtk_label_set_text(GTK_LABEL(a->audio_label), a->audio_note ? a->audio_note : "");
-    gtk_widget_set_tooltip_text(a->audio_label, a->audio_note);
-    gtk_widget_set_visible(a->audio_label, a->audio_note != NULL);
+    gtk_widget_set_tooltip_text(a->audio_box, a->audio_note);
+    gtk_widget_set_visible(a->audio_box, a->audio_note != NULL);
 
     sync_play_ui(a, FALSE);
     update_sensitivity(a);
@@ -2575,10 +2893,12 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, App *a)
     if ((ctrl && !arrow) || (ev->state & GDK_MOD1_MASK))
         return FALSE;
 
-    if (fade_typing(a)) {
+    if (fade_typing(a) || end_typing(a) || release_typing(a)) {
         if (key == GDK_KEY_Return || key == GDK_KEY_KP_Enter || key == GDK_KEY_Tab ||
             key == GDK_KEY_ISO_Left_Tab || key == GDK_KEY_Escape) {
             fade_done(a, key != GDK_KEY_Escape);
+            end_done(a, key != GDK_KEY_Escape);
+            release_done(a, key != GDK_KEY_Escape);
             return TRUE;
         }
         if (fade_edit_key(ev->keyval))
@@ -2744,8 +3064,9 @@ static void build_ui(App *a)
     /* Make it plain at a glance whether looping is on. */
     GtkCssProvider *css = gtk_css_provider_new();
     gtk_css_provider_load_from_data(css,
-        "button.loop-toggle:checked { color: #8fd3ff; border-color: #3f729b;"
-        " background-image: none; background-color: #1b2c3b; }", -1, NULL);
+        "button.loop-toggle:checked, button.release-toggle:checked { color: #8fd3ff;"
+        " border-color: #3f729b; background-image: none; background-color: #1b2c3b; }"
+        "button.release-toggle { padding-left: 6px; padding-right: 6px; }", -1, NULL);
     gtk_style_context_add_provider_for_screen(gdk_screen_get_default(), GTK_STYLE_PROVIDER(css),
                                               GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
     g_object_unref(css);
@@ -2790,10 +3111,43 @@ static void build_ui(App *a)
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->loop_btn), TRUE);
     gtk_widget_set_tooltip_text(a->loop_btn,
                                 "Keep repeating between the loop markers. Turn off to let the "
-                                "note play out to its end (Ctrl+L)");
+                                "note play out to its end, where the end fade takes it down "
+                                "(Ctrl+L)");
     gtk_widget_set_can_focus(a->loop_btn, FALSE);
     g_signal_connect(a->loop_btn, "toggled", G_CALLBACK(on_loop_toggled), a);
     gtk_box_pack_start(GTK_BOX(bar), a->loop_btn, FALSE, FALSE, 0);
+
+    /* The end fade, beside the switch that lets the note run on to its end. */
+    GtkWidget *end_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    gtk_widget_set_margin_start(end_box, 6);
+    a->end_spin = gtk_spin_button_new_with_range(0, FADE_MAX_MS, 1);
+    gtk_spin_button_set_digits(GTK_SPIN_BUTTON(a->end_spin), 1);
+    gtk_spin_button_set_increments(GTK_SPIN_BUTTON(a->end_spin), 1, 10);
+    gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(a->end_spin), TRUE);
+    gtk_entry_set_width_chars(GTK_ENTRY(a->end_spin), 5);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(a->end_spin), a->end_ms);
+    gtk_widget_set_tooltip_text(end_box,
+                                "How long the end of the recording takes to fade out, in "
+                                "milliseconds, when the note runs on to its end instead of "
+                                "coming round: with Loop off, under Play or a held key, and "
+                                "for a key let go to play out, where it ends with the tail if "
+                                "one is set. It keeps a recording that stops short, or a tail "
+                                "that does, from ending on a click. The lighter stretch at the end "
+                                "of the waveform is what it fades. 0 plays the end as "
+                                "recorded. It is a length of its own: the loop fade, set under "
+                                "the waveform, is not changed by it and does not change it, "
+                                "and a loop that comes round is never touched by it. It is "
+                                "part of playback here and is not written to saved files");
+    g_signal_connect(a->end_spin, "value-changed", G_CALLBACK(on_end_changed), a);
+    g_signal_connect(a->end_spin, "button-press-event", G_CALLBACK(box_press), a);
+    g_signal_connect(a->end_spin, "button-release-event", G_CALLBACK(box_release), a);
+    g_signal_connect(a->end_spin, "scroll-event", G_CALLBACK(end_scroll), a);
+    GtkWidget *end_name = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(end_name), "<b>End fade</b>");
+    gtk_box_pack_start(GTK_BOX(end_box), end_name, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(end_box), a->end_spin, FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(end_box), gtk_label_new("ms"), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(bar), end_box, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(bar), separator(), FALSE, FALSE, 0);
 
     a->snap_btn = gtk_check_button_new_with_label("Snap to zero crossings");
@@ -2809,14 +3163,22 @@ static void build_ui(App *a)
     gtk_widget_set_can_focus(a->snap_btn, FALSE);
     gtk_box_pack_start(GTK_BOX(bar), a->snap_btn, FALSE, FALSE, 0);
 
-    /* Says so when the note cannot be heard, in whatever room the bar has. */
+    /* Says so when the note cannot be heard, in whatever room the bar has;
+     * where that is too little for the words, the sign still shows. */
+    a->audio_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
     a->audio_label = gtk_label_new("");
     gtk_label_set_ellipsize(GTK_LABEL(a->audio_label), PANGO_ELLIPSIZE_END);
     gtk_label_set_max_width_chars(GTK_LABEL(a->audio_label), 1);
     gtk_label_set_xalign(GTK_LABEL(a->audio_label), 0.0);
-    gtk_widget_set_margin_start(a->audio_label, 12);
-    gtk_widget_set_no_show_all(a->audio_label, TRUE);
-    gtk_box_pack_start(GTK_BOX(bar), a->audio_label, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(a->audio_box),
+                       gtk_image_new_from_icon_name("audio-volume-muted-symbolic",
+                                                    GTK_ICON_SIZE_BUTTON), FALSE, FALSE, 0);
+    gtk_box_pack_start(GTK_BOX(a->audio_box), a->audio_label, TRUE, TRUE, 0);
+    gtk_widget_set_margin_start(a->audio_box, 8);
+    gtk_widget_show_all(a->audio_box);
+    gtk_widget_set_no_show_all(a->audio_box, TRUE);
+    gtk_widget_hide(a->audio_box);
+    gtk_box_pack_start(GTK_BOX(bar), a->audio_box, TRUE, TRUE, 0);
 
     a->zoom_loop_btn = tool_button(NULL, "Zoom to Loop", "Show the loop (Ctrl+Z)",
                                    G_CALLBACK(on_zoom_loop), a);
@@ -2978,6 +3340,59 @@ static void build_ui(App *a)
         gtk_grid_attach(GTK_GRID(side), spin, 1, i, 1, 1);
         *boxes[i].spin = spin;
     }
+    /* What a note does once its key is let go. */
+    int row = G_N_ELEMENTS(boxes);
+    const char *release_tip =
+        "What a note does once its key is let go.\n\n"
+        "Play out: it leaves its loop and plays on from where the playhead is, through the "
+        "rest of the note as it was recorded, its release, to the end, or for as much of "
+        "it as the tail under this is set to. Let go while the loop is fading, it plays on "
+        "from the end of the loop. Press the key again meanwhile and the note starts again "
+        "from its attack.\n\n"
+        "Fade: it dies away where it is, still going round its loop, over the fade length. "
+        "Switching to Fade also fades the notes that are playing out.\n\n"
+        "This is part of playing the keys here and is not written to saved files";
+    GtkWidget *release_name = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(release_name), "<b>Release</b>");
+    gtk_label_set_xalign(GTK_LABEL(release_name), 0.0);
+    GtkWidget *release_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    gtk_style_context_add_class(gtk_widget_get_style_context(release_box), "linked");
+    a->release_out = gtk_radio_button_new_with_label(NULL, "Play out");
+    a->release_fade = gtk_radio_button_new_with_label_from_widget(
+        GTK_RADIO_BUTTON(a->release_out), "Fade");
+    GtkWidget *modes[] = {a->release_out, a->release_fade};
+    for (int i = 0; i < 2; i++) {
+        gtk_toggle_button_set_mode(GTK_TOGGLE_BUTTON(modes[i]), FALSE); /* drawn as buttons */
+        gtk_widget_set_can_focus(modes[i], FALSE);
+        gtk_style_context_add_class(gtk_widget_get_style_context(modes[i]), "release-toggle");
+        gtk_widget_set_tooltip_text(modes[i], release_tip);
+        gtk_box_pack_start(GTK_BOX(release_box), modes[i], TRUE, TRUE, 0);
+    }
+    gtk_toggle_button_set_active(
+        GTK_TOGGLE_BUTTON(a->release_fades ? a->release_fade : a->release_out), TRUE);
+    gtk_widget_set_tooltip_text(release_name, release_tip);
+    gtk_grid_attach(GTK_GRID(side), release_name, 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(side), release_box, 1, row, 1, 1);
+    row++;
+
+    a->release_title = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(a->release_title), 0.0);
+    a->release_spin = gtk_spin_button_new_with_range(0, RELEASE_MAX_MS, 1);
+    gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(a->release_spin), FALSE); /* it can read "all" */
+    gtk_spin_button_set_update_policy(GTK_SPIN_BUTTON(a->release_spin), GTK_UPDATE_IF_VALID);
+    gtk_entry_set_width_chars(GTK_ENTRY(a->release_spin), 4);
+    g_signal_connect(a->release_spin, "output", G_CALLBACK(release_box_output), a);
+    g_signal_connect(a->release_spin, "input", G_CALLBACK(release_box_input), a);
+    g_signal_connect(a->release_spin, "value-changed", G_CALLBACK(on_release_changed), a);
+    g_signal_connect(a->release_spin, "button-press-event", G_CALLBACK(box_press), a);
+    g_signal_connect(a->release_spin, "button-release-event", G_CALLBACK(box_release), a);
+    g_signal_connect(a->release_spin, "scroll-event", G_CALLBACK(release_scroll), a);
+    release_box_sync(a);
+    g_signal_connect(a->release_fade, "toggled", G_CALLBACK(on_release_toggled), a);
+    gtk_grid_attach(GTK_GRID(side), a->release_title, 0, row, 1, 1);
+    gtk_grid_attach(GTK_GRID(side), a->release_spin, 1, row, 1, 1);
+    row++;
+
     a->keys_note = gtk_label_new("");
     gtk_label_set_xalign(GTK_LABEL(a->keys_note), 0.0);
     small = pango_attr_list_new();
@@ -2994,10 +3409,11 @@ static void build_ui(App *a)
                                 "black key. What is shown on a key is the computer key that "
                                 "plays it. Page Up and Page Down move them an octave. The note "
                                 "sounds from its attack and holds in its loop for as long as "
-                                "the key is down, with Shift held or not. Ctrl+Z, Ctrl+F and "
+                                "the key is down, with Shift held or not; let go, it does as "
+                                "Release has it. Ctrl+Z, Ctrl+F and "
                                 "Ctrl+L zoom to the loop, show the whole note and turn looping "
                                 "on or off");
-    gtk_grid_attach(GTK_GRID(side), a->keys_note, 0, G_N_ELEMENTS(boxes), 2, 1);
+    gtk_grid_attach(GTK_GRID(side), a->keys_note, 0, row, 2, 1);
     gtk_box_pack_start(GTK_BOX(a->keys_box), side, FALSE, FALSE, 0);
 
     a->keyboard = canvas(a, KEYBOARD_H, G_CALLBACK(keys_draw));
@@ -3018,6 +3434,7 @@ static gboolean write_state(gpointer ud)
     int64_t pos = 0, wrap_at = 0, blend = 0, blend_into = 0, note_pos = 0;
     gboolean playing = FALSE;
     int voices = 0, key_note = -1;
+    GString *notes = g_string_new("[");
     audio_lock(a);
     if (a->smp) {
         pos = a->eng.pos;
@@ -3030,12 +3447,52 @@ static gboolean write_state(gpointer ud)
         voices = keys_sounding(&a->keys);
         key_note = key ? key->note : -1;
         note_pos = key ? key->eng.pos : 0;
+        /* Every note sounding from the keys: its key, what it is doing, and
+         * where its playhead is. */
+        static const char *const phases[] = {"held", "out", "fade"};
+        for (int i = 0; i < KEYS_SLOTS; i++) {
+            const Voice *v = &a->keys.v[i];
+            if (v->on)
+                g_string_append_printf(notes, "%s[%d, \"%s\", %" G_GINT64_FORMAT "]",
+                                       notes->len > 1 ? ", " : "", v->note,
+                                       v->cut_len ? "cut" : phases[voice_phase(v)], v->eng.pos);
+        }
     }
     audio_unlock(a);
+    g_string_append(notes, "]");
 
     /* The keyboard: each key with its name, where it is in the window, and
      * the computer key shown on it. */
-    GtkAllocation kb, rb, lb, hb;
+    GtkAllocation kb, rb, lb, hb, ob, db, nb, eb;
+    gtk_widget_get_allocation(a->end_spin, &eb);
+    gtk_widget_translate_coordinates(a->end_spin, a->win, 0, 0, &eb.x, &eb.y);
+    char em[G_ASCII_DTOSTR_BUF_SIZE];
+    g_ascii_formatd(em, sizeof em, "%.3f", a->end_ms);
+    gtk_widget_get_allocation(a->release_out, &ob);
+    gtk_widget_translate_coordinates(a->release_out, a->win, 0, 0, &ob.x, &ob.y);
+    gtk_widget_get_allocation(a->release_fade, &db);
+    gtk_widget_translate_coordinates(a->release_fade, a->win, 0, 0, &db.x, &db.y);
+    gtk_widget_get_allocation(a->release_spin, &nb);
+    gtk_widget_translate_coordinates(a->release_spin, a->win, 0, 0, &nb.x, &nb.y);
+    static const char *const shown[] = {"held", "out", "fade"};
+    char *release = g_strdup_printf(
+        "\"release\": \"%s\", \"release_ms\": %d, \"release_text\": \"%s\", "
+        "\"release_out_box\": [%d, %d, %d, %d], \"release_fade_box\": [%d, %d, %d, %d], "
+        "\"release_box\": [%d, %d, %d, %d], \"release_typing\": %s, "
+        "\"release_title\": \"%s\", \"tail_ms\": %d, \"shown_phase\": \"%s\", "
+        "\"shown_pos\": %" G_GINT64_FORMAT ", \"notes\": %s, "
+        "\"end_ms\": %s, \"end_frames\": %" G_GINT64_FORMAT ", "
+        "\"end_box\": [%d, %d, %d, %d], \"end_typing\": %s, \"loop_on\": %s",
+        a->release_fades ? "fade" : "out", (int)a->release_ms,
+        gtk_entry_get_text(GTK_ENTRY(a->release_spin)),
+        ob.x, ob.y, ob.width, ob.height, db.x, db.y, db.width, db.height,
+        nb.x, nb.y, nb.width, nb.height, release_typing(a) ? "true" : "false",
+        gtk_label_get_text(GTK_LABEL(a->release_title)), a->tail_all ? -1 : (int)a->tail_ms,
+        a->key_note >= 0 ? shown[a->key_phase] : "", a->play_pos, notes->str,
+        em, a->smp ? end_want(a) : 0, eb.x, eb.y, eb.width, eb.height,
+        end_typing(a) ? "true" : "false",
+        gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn)) ? "true" : "false");
+    g_string_free(notes, TRUE);
     gtk_widget_get_allocation(a->keyboard, &kb);
     gtk_widget_translate_coordinates(a->keyboard, a->win, 0, 0, &kb.x, &kb.y);
     gtk_widget_get_allocation(a->root_spin, &rb);
@@ -3122,7 +3579,8 @@ static gboolean write_state(gpointer ud)
         "\"high\": %d, \"high_name\": \"%s\", \"high_box\": [%d, %d, %d, %d], "
         "\"high_typing\": %s, \"dim\": %s, \"keys_note\": \"%s\", "
         "\"keys\": %s, \"held\": %s, \"voices\": %d, \"note\": %d, "
-        "\"note_pos\": %" G_GINT64_FORMAT ", \"shown_note\": %d, \"status\": \"%s\"}\n",
+        "\"note_pos\": %" G_GINT64_FORMAT ", \"shown_note\": %d, \"status\": \"%s\", "
+        "%s}\n",
         a->smp ? "true" : "false", a->smp ? a->smp->frames : 0, a->smp ? a->smp->rate : 0,
         a->loop_s, a->loop_e, playing ? "true" : "false", pos, wrap_at, a->cursor,
         a->modified ? "true" : "false",
@@ -3142,7 +3600,8 @@ static gboolean write_state(gpointer ud)
         a->high, high_name, hb.x, hb.y, hb.width, hb.height,
         box_typing(a, a->high_spin) ? "true" : "false", dim->str, keys_note,
         keys->str, held->str, voices, key_note,
-        note_pos, a->key_note, gtk_label_get_text(GTK_LABEL(a->pos_label)));
+        note_pos, a->key_note, gtk_label_get_text(GTK_LABEL(a->pos_label)), release);
+    g_free(release);
     g_string_free(keys, TRUE);
     g_string_free(held, TRUE);
     g_string_free(dim, TRUE);
@@ -3169,6 +3628,9 @@ int main(int argc, char **argv)
     a->high = NOTE_MAX;
     a->type_base = ROOT_DEFAULT - 12;
     a->mouse_note = a->key_note = -1;
+    a->release_ms = RELEASE_DEFAULT_MS;
+    a->tail_all = TRUE;
+    a->end_ms = END_DEFAULT_MS;
 
     gtk_init(&argc, &argv);
     if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {

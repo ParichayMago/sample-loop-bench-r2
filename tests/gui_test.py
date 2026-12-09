@@ -5,7 +5,10 @@ that the loop follows. Slides the whole loop along the note and checks the
 match figure shown beside it. Holds the note and nudges its loop with the
 arrow keys, and checks what was heard meanwhile. Plays the note from the
 keyboard along the bottom, with the computer keyboard and the mouse, and
-checks the pitch of what was heard and how its loop came round."""
+checks the pitch of what was heard and how its loop came round. Lets go of
+held keys with the release set to play out and set to fade, and checks where
+the playhead went and what was heard of the rest of the note. Plays a note
+that stops short to its end with looping off, and checks the end fade."""
 
 import json
 import math
@@ -182,6 +185,60 @@ class Editor:
         return self.wait(lambda s: s[which + "_name"].lower() == want
                          and not s[which + "_typing"],
                          "the %s key to be set to %s" % (which, want))
+
+    def set_release(self, mode):
+        """Clicks Play out ("out") or Fade ("fade") beside the keyboard, then
+        takes the pointer back off it."""
+        x, y, w, h = self.state()["release_%s_box" % mode]
+        self.xdo("mousemove", x + w // 2, y + h // 2)
+        self.xdo("click", 1)
+        st = self.wait(lambda s: s["release"] == mode, "the release to be set to " + mode)
+        self.xdo("mousemove", round(self.frame_x(1000)), round(self.wave_y(0.3)))
+        return st
+
+    def set_release_fade(self, ms):
+        """Types a fade length into its box beside the keyboard."""
+        x, y, w, h = self.state()["release_box"]
+        self.xdo("mousemove", x + 16, y + h // 2)
+        self.xdo("click", 1)
+        self.wait(lambda s: s["release_typing"], "the fade length box to take the keyboard")
+        self.xdo("key", "ctrl+a")
+        self.xdo("type", "%d" % ms)
+        self.xdo("key", "Return")
+        return self.wait(lambda s: s["release_ms"] == ms and not s["release_typing"],
+                         "the fade length to be set to %d ms" % ms)
+
+    def set_end_fade(self, ms):
+        """Types an end fade into its box beside the Loop switch."""
+        x, y, w, h = self.state()["end_box"]
+        self.xdo("mousemove", x + 16, y + h // 2)
+        self.xdo("click", 1)
+        self.wait(lambda s: s["end_typing"], "the end fade box to take the keyboard")
+        self.xdo("key", "ctrl+a")
+        self.xdo("type", "%g" % ms)
+        self.xdo("key", "Return")
+        st = self.wait(lambda s: abs(s["end_ms"] - ms) < 1e-6 and not s["end_typing"],
+                       "the end fade to be set to %g ms" % ms)
+        self.xdo("mousemove", round(self.frame_x(1000)), round(self.wave_y(0.3)))
+        return st
+
+    def set_tail(self, ms):
+        """Types a tail into the box beside the keyboard, which holds it
+        while the release is set to play out; a number as long as the note
+        or longer is all of it."""
+        x, y, w, h = self.state()["release_box"]
+        self.xdo("mousemove", x + 16, y + h // 2)
+        self.xdo("click", 1)
+        self.wait(lambda s: s["release_typing"], "the tail box to take the keyboard")
+        self.xdo("key", "ctrl+a")
+        self.xdo("type", "%d" % ms)
+        self.xdo("key", "Return")
+        whole = self.state()["frames"] * 1000 / self.state()["rate"]
+        want = -1 if ms >= whole else ms
+        st = self.wait(lambda s: s["tail_ms"] == want and not s["release_typing"],
+                       "the tail to be set to %d ms" % ms)
+        self.xdo("mousemove", round(self.frame_x(1000)), round(self.wave_y(0.3)))
+        return st
 
     def place_marker(self, which, frame):
         """Puts a marker on an exact frame, off the zero crossings: a rough
@@ -1644,7 +1701,7 @@ def test_keyboard(data):
     it does on the root, and the root must be settable."""
     src = [x / 32768.0 for x in data]
     with Editor(capture_audio=True) as ed:
-        s = ed.state()
+        s = ed.set_release("fade")  # a note let go dies away; test_release has the rest
         capture = s["audio"] == "disk"
         if not capture:
             print("skip keyboard audio checks: this SDL build cannot capture audio to a file")
@@ -1714,7 +1771,8 @@ def test_keyboard(data):
             lit = px(x + 3, y + h - 6)
             check(lit[0] > 200 and lit[0] > lit[2] + 40, "the key that is down is lit (%r)" % (lit,))
         ed.xdo("keyup", "comma")
-        st = ed.wait(lambda st: st["held"] == [] and st["voices"] == 0, "the note to die away")
+        st = ed.wait(lambda st: st["held"] == [] and st["voices"] == 0
+                     and st["shown_note"] == -1, "the note to die away")
         check(st["status"].startswith("Stopped") and st["shown_note"] == -1,
               "letting go of the key lets the note go")
         time.sleep(0.3)
@@ -2028,6 +2086,756 @@ def test_keyboard(data):
           "and the G3 key now sounds three semitones above it: %.2f cents" % cents)
 
 
+def watch(ed, until, what, timeout=8.0):
+    """The states of the editor from now until one that `until` is true of,
+    each with the time it was seen at."""
+    seen, deadline = [], time.time() + timeout
+    while time.time() < deadline:
+        try:
+            st = ed.state()
+        except (OSError, ValueError):
+            continue
+        seen.append((time.time(), st))
+        if until(st):
+            return seen
+        time.sleep(0.02)
+    raise AssertionError("timed out waiting for %s; last state %r" % (what, seen[-1][1]))
+
+
+def once_shown(states, cond):
+    """The states from the first that `cond` is true of: the window takes a
+    moment to show what has happened to a note."""
+    first = next((k for k, st in enumerate(states) if cond(st)), len(states))
+    return states[first:], first
+
+
+def test_release(data):
+    """Holds keys and lets go of them. A note let go must leave its loop and
+    play on from where its playhead is through the rest of the note, to its
+    end; switched to Fade it must die away in its loop over the fade length,
+    which can be set. Checked in the editor's state, where the playhead
+    goes, and in the audio sent out."""
+    src = [x / 32768.0 for x in data]
+    natural = max(abs(src[i] - src[i - 1]) for i in range(1, len(src)))
+    with Editor(capture_audio=True) as ed:
+        s = ed.state()
+        capture = s["audio"] == "disk"
+        if not capture:
+            print("skip release audio checks: this SDL build cannot capture audio to a file")
+        rate, frames = s["rate"], s["frames"]
+
+        # The setting lies with the others beside the keyboard, and begins
+        # on Play out, with the box under it holding the tail: all of it.
+        kx = s["keyboard"][0]
+        ob, fb, nb = s["release_out_box"], s["release_fade_box"], s["release_box"]
+        check(s["release"] == "out" and s["release_title"] == "Tail (ms)"
+              and s["release_text"] == "all" and s["tail_ms"] == -1 and not s["modified"],
+              "a note let go plays out to begin with, and plays %s of the rest of the note"
+              % s["release_text"])
+        check(ob[0] + ob[2] <= fb[0] and fb[0] + fb[2] <= kx and nb[0] + nb[2] <= kx
+              and s["high_box"][1] + s["high_box"][3] <= ob[1] and ob[1] + ob[3] <= nb[1]
+              and nb[1] + nb[3] <= 760 and min(ob[2], fb[2]) > 30 and nb[2] > 60,
+              "Play out and Fade and the box for their length lie under the high key, beside "
+              "the keyboard")
+        check(len(s["keys"]) >= 61 and s["wave"][3] >= 220,
+              "the keyboard still shows five octaves and the waveform keeps its room "
+              "(%d keys, %d pixels)" % (len(s["keys"]), s["wave"][3]))
+        px = ed.pixels()
+        if px:
+            on, off = px(ob[0] + 5, ob[1] + ob[3] // 2), px(fb[0] + fb[2] - 5, fb[1] + fb[3] // 2)
+            check(on[2] > on[0] + 15 and abs(off[2] - off[0]) < 15,
+                  "Play out is lit as the one chosen (%r against %r)" % (on, off))
+        st = ed.set_release("fade")
+        back = ed.set_release("out")
+        check(st["release_title"] == "Fade (ms)" and st["release_text"] == "60"
+              and not st["modified"] and back["release_title"] == "Tail (ms)"
+              and back["release_text"] == "all" and not back["modified"],
+              "it is a setting of the bench, not of the note: changing it leaves the note "
+              "with nothing to save")
+
+        # A short loop, so that a held key comes round it many times.
+        ed.drag_marker("end", int(0.8 * rate))
+        s = ed.drag_marker("start", int(0.6 * rate))
+        ls, le, lag, fade = s["loop_start"], s["loop_end"], s["fade_lag"], s["fade_frames"]
+        ed.xdo("mousemove", round(ed.frame_x(frames // 2)), round(ed.wave_y(0.3)))
+
+        # Hold the root key and let go: the playhead leaves the loop and
+        # runs through the rest of the note to its end.
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [55] and st["note"] == 55, "the root key to sound")
+        time.sleep(1.4)
+        before = ed.state()
+        ed.xdo("keyup", "comma")
+        up = time.time()
+        seen = watch(ed, lambda st: st["voices"] == 0 and st["shown_note"] == -1,
+                     "the note to play out")
+        gone = seen[-1][0]
+        out_states = [st for _, st in seen if st["held"] == [] and st["voices"] == 1]
+        check(before["held"] == [55] and ls <= before["note_pos"] < le
+              and before["status"].startswith("Playing G3") and before["shown_phase"] == "held",
+              "the held key is in its loop (%.3f s)" % (before["note_pos"] / rate))
+        showing, late = once_shown(out_states, lambda st: st["shown_phase"] == "out")
+        check(len(showing) >= 10 and late <= 6
+              and all(st["note"] == -1 and st["notes"][0][:2] == [55, "out"] for st in out_states)
+              and all(st["shown_note"] == 55 and st["shown_phase"] == "out"
+                      and st["status"].startswith("Playing out G3") for st in showing),
+              "let go, the key is up and its note goes on sounding: %r"
+              % showing[len(showing) // 2]["status"])
+        heads = [st["notes"][0][2] for st in out_states]
+        shown = [st["shown_pos"] for st in showing]
+        check(all(b >= a for a, b in zip(heads, heads[1:])) and heads[-1] > frames - 0.15 * rate
+              and sum(le < h for h in heads) >= 6
+              and all(b >= a for a, b in zip(shown, shown[1:])) and shown[-1] > frames - 0.2 * rate,
+              "its playhead never goes back into the loop: it runs on past the loop end, "
+              "through the rest of the note, to %.3f s of %.3f s" % (heads[-1] / rate, frames / rate))
+        took = gone - up
+        check((frames - le) / rate - 0.15 < took < (frames - ls) / rate + 0.35,
+              "it sounds for as long as the rest of the note lasts from where it was let go "
+              "(%.2f s; the note ends %.2f s after the loop end)" % (took, (frames - le) / rate))
+        final = seen[-1][1]
+        check(final["status"].startswith("Stopped") and final["notes"] == [],
+              "and is gone when the note has ended")
+        time.sleep(0.3)
+
+        # A fifth above, held and let go.
+        ed.xdo("keydown", "w")
+        ed.wait(lambda st: st["held"] == [62] and st["note"] == 62, "the fifth to sound")
+        time.sleep(1.0)
+        ed.xdo("keyup", "w")
+        seen = watch(ed, lambda st: st["voices"] == 0, "the fifth to play out")
+        check(any(st["notes"] and st["notes"][0][:2] == [62, "out"] and st["notes"][0][2] > le
+                  and st["status"].startswith("Playing out D4") for _, st in seen),
+              "a fifth above the root, let go, plays out past the loop end as well")
+        time.sleep(0.3)
+
+        # A key struck and let go at once, long before its loop.
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [55], "the root key to sound")
+        ed.xdo("keyup", "comma")
+        seen = watch(ed, lambda st: st["voices"] == 0 and st["held"] == [], "the note to play out")
+        check(any(st["held"] == [] and st["notes"] and st["notes"][0][2] < ls for _, st in seen)
+              and any(st["notes"] and st["notes"][0][2] > le for _, st in seen),
+              "a key let go before its note has reached the loop plays the note through, once")
+        time.sleep(0.3)
+
+        # Two keys: one let go plays out under the one still held, and the
+        # playhead stays with the key that is down.
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [55], "the root key to sound")
+        time.sleep(0.9)
+        ed.xdo("keydown", "w")
+        ed.wait(lambda st: st["held"] == [55, 62] and st["note"] == 62, "the fifth to join it")
+        ed.xdo("keyup", "w")
+        seen = watch(ed, lambda st: st["voices"] == 1 and st["held"] == [55], "the fifth to end")
+        both = [st for _, st in seen if st["voices"] == 2 and st["held"] == [55]]
+        showing, late = once_shown(both, lambda st: st["shown_note"] == 55)
+        check(len(showing) >= 5 and late <= 6
+              and all(st["shown_note"] == 55 and st["shown_phase"] == "held"
+                      and st["status"].startswith("Playing G3") for st in showing)
+              and all(ls <= st["note_pos"] < le
+                      and sorted(n[1] for n in st["notes"]) == ["held", "out"] for st in both),
+              "a key let go plays out under one that is held, which holds in its loop and "
+              "keeps the playhead")
+        ed.xdo("keyup", "comma")
+        ed.wait(lambda st: st["voices"] == 0 and st["shown_note"] == -1, "the root to play out")
+        time.sleep(0.3)
+
+        # The loop can be moved and looping turned on and off under a note
+        # that is playing out: it has left the loop and stays out of it.
+        ed.xdo("keydown", "z")
+        ed.wait(lambda st: st["held"] == [43] and st["note_pos"] > ls, "the low key to sound")
+        ed.xdo("keyup", "z")
+        ed.wait(lambda st: st["notes"] and st["notes"][0][:2] == [43, "out"], "it to be let go")
+        ed.key("ctrl+l")
+        ed.key("ctrl+l")
+        moved = ed.drag_marker("end", int(1.6 * rate))
+        seen = watch(ed, lambda st: st["voices"] == 0, "the low key to play out")
+        heads = [st["notes"][0][2] for _, st in seen if st["notes"]]
+        check(moved["loop_end"] > 1.5 * rate and all(b >= a for a, b in zip(heads, heads[1:]))
+              and heads[-1] > frames - 0.2 * rate,
+              "with looping turned off and on and the loop end moved under a note that is "
+              "playing out, the note plays on to its end")
+        ed.drag_marker("end", le)
+        ed.wait(lambda st: st["loop_end"] == le, "the loop to be put back")
+        ed.xdo("mousemove", round(ed.frame_x(frames // 2)), round(ed.wave_y(0.3)))
+        time.sleep(0.3)
+
+        # The switch back to the short fade: a note let go dies away.
+        st = ed.set_release("fade")
+        check(st["release_title"] == "Fade (ms)" and st["release_ms"] == 60
+              and st["release_text"] == "60",
+              "with Fade the box under it holds the fade length, 60 ms")
+        px = ed.pixels()
+        if px:
+            off, on = px(ob[0] + 5, ob[1] + ob[3] // 2), px(fb[0] + fb[2] - 5, fb[1] + fb[3] // 2)
+            check(on[2] > on[0] + 15 and abs(off[2] - off[0]) < 15,
+                  "Fade is lit as the one chosen (%r against %r)" % (on, off))
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [55], "the root key to sound")
+        time.sleep(1.2)
+        ed.xdo("keyup", "comma")
+        up = time.time()
+        seen = watch(ed, lambda st: st["voices"] == 0 and st["held"] == [], "the note to die away")
+        check(seen[-1][0] - up < 0.45
+              and all(ls <= st["notes"][0][2] < le for _, st in seen if st["notes"]),
+              "set to Fade, a note let go dies away at once, in its loop (gone within %.2f s)"
+              % (seen[-1][0] - up))
+        time.sleep(0.3)
+
+        # The fade length: typed, stepped, and put back by Esc.
+        st = ed.set_release_fade(400)
+        check(st["release_text"] == "400",
+              "a number typed into the fade length box is the fade length: %s ms"
+              % st["release_text"])
+        ed.xdo("click", 4)
+        ed.wait(lambda st: st["release_ms"] == 401, "the fade length to step up")
+        ed.xdo("click", 5)
+        st = ed.wait(lambda st: st["release_ms"] == 400, "the fade length to step down")
+        check(not st["release_typing"] and st["held"] == [],
+              "scrolling over the box steps it a millisecond at a time")
+        ed.xdo("click", 1)
+        ed.wait(lambda st: st["release_typing"], "the fade length box to take the keyboard")
+        ed.xdo("key", "ctrl+a")
+        ed.xdo("type", "999")
+        ed.xdo("key", "Escape")
+        st = ed.wait(lambda st: not st["release_typing"], "the box to give the keyboard back")
+        check(st["release_ms"] == 400 and st["release_text"] == "400" and st["voices"] == 0,
+              "Esc puts back the fade length there was, and the digits typed play nothing")
+        ed.xdo("mousemove", round(ed.frame_x(frames // 2)), round(ed.wave_y(0.3)))
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [55], "the root key to sound")
+        time.sleep(1.2)
+        ed.xdo("keyup", "comma")
+        up = time.time()
+        seen = watch(ed, lambda st: st["voices"] == 0 and st["held"] == [], "the note to die away")
+        dying = [st for _, st in seen if st["held"] == [] and st["notes"]]
+        check(0.25 < seen[-1][0] - up < 0.75 and len(dying) >= 4
+              and all(st["notes"][0][1] == "fade" and ls <= st["notes"][0][2] < le for st in dying)
+              and any(st["status"].startswith("Fading G3") for st in dying),
+              "with a fade length of 400 ms it dies away over that, still going round its "
+              "loop (gone after %.2f s): %r" % (seen[-1][0] - up, dying[len(dying) // 2]["status"]))
+        time.sleep(0.3)
+
+        # Back to Play out. A key that stops playing, because the low key
+        # is taken past it, is still silenced rather than played out.
+        st = ed.set_release("out")
+        check(st["release_title"] == "Tail (ms)" and st["release_text"] == "all"
+              and st["release_ms"] == 400,
+              "with Play out the box holds the tail again, and the fade length is kept as it "
+              "was set")
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [55] and st["note_pos"] > ls, "the root key to sound")
+        ed.set_key("low", "a3")
+        gone = ed.wait(lambda st: st["voices"] == 0, "the key to fall silent", timeout=0.8)
+        check(gone["held"] == [] and 55 in gone["dim"],
+              "a held key that the low key is taken past falls silent, though notes let go "
+              "play out")
+        ed.xdo("keyup", "comma")
+        ed.set_key("low", "c-1")
+        ed.xdo("mousemove", round(ed.frame_x(frames // 2)), round(ed.wave_y(0.3)))
+        time.sleep(0.3)
+
+        # Switching to Fade fades a note that is playing out: an octave
+        # below the root, where the rest of the note lasts twice as long.
+        ed.xdo("keydown", "z")
+        ed.wait(lambda st: st["held"] == [43] and st["note_pos"] > ls, "the low key to sound")
+        ed.xdo("keyup", "z")
+        ed.wait(lambda st: st["notes"] and st["notes"][0][:2] == [43, "out"], "it to be let go")
+        ed.set_release("fade")
+        switched = time.time()
+        seen = watch(ed, lambda st: st["voices"] == 0, "the low key to die away")
+        check(seen[-1][0] - switched < 0.8 and 2 * (frames - le) / rate > 2.0
+              and all(st["notes"][0][1] == "fade" for _, st in seen if st["notes"]),
+              "switching to Fade while a note plays out has it die away from then, over the "
+              "fade length (gone %.2f s later, with %.1f s of the note still to come)"
+              % (seen[-1][0] - switched, 2 * (frames - seen[0][1]["notes"][0][2]) / rate))
+        time.sleep(0.3)
+
+        # The tail: how much of the note plays once the key is let go. The
+        # note stops that much further on, well short of the end of the
+        # recording, and the end fade ends there.
+        ed.set_release("out")
+        st = ed.set_tail(300)
+        tail_n = round(0.3 * rate)
+        check(st["release_title"] == "Tail (ms)" and st["release_text"] == "300"
+              and st["release_ms"] == 400 and st["end_ms"] == 5,
+              "a number typed into the box under Play out is the tail, 300 ms; the fade "
+              "length and the end fade stay as they were")
+        tails = []
+        for name, note, end_ms in (("comma", 55, 5), ("comma", 55, 500), ("w", 62, 500)):
+            if ed.state()["end_ms"] != end_ms:
+                ed.set_end_fade(end_ms)
+            ed.xdo("mousemove", round(ed.frame_x(frames // 2)), round(ed.wave_y(0.3)))
+            ed.xdo("keydown", name)
+            ed.wait(lambda st: st["held"] == [note], "the key to sound")
+            time.sleep(1.2)
+            ed.xdo("keyup", name)
+            up = time.time()
+            seen = watch(ed, lambda st: st["voices"] == 0 and st["held"] == [],
+                         "the tail to be over")
+            tails.append((seen[-1][0] - up,
+                          [st["notes"][0] for _, st in seen if st["notes"] and st["held"] == []],
+                          [st["status"] for _, st in seen if st["shown_phase"] == "out"]))
+            time.sleep(0.3)
+        took, heads, said = tails[0]
+        check(0.15 < took < 0.6 and len(heads) >= 3
+              and all(h[1] == "out" and h[2] <= le + tail_n for h in heads)
+              and le + tail_n < frames - 0.5 * rate and any(t.startswith("Playing out G3") for t in said),
+              "with a tail of 300 ms the root key let go plays out for that long and stops "
+              "(gone after %.2f s, the playhead no further than %.3f s of %.3f s)"
+              % (took, max(h[2] for h in heads) / rate, frames / rate))
+        took, heads, said = tails[2]
+        check(0.05 < took < 0.45 and all(h[2] <= le + tail_n + 300 for h in heads),
+              "a fifth above plays the same 300 ms of the note, in less time (gone after "
+              "%.2f s)" % took)
+        st = ed.set_tail(99999)
+        check(st["release_text"] == "all" and st["tail_ms"] == -1,
+              "a tail longer than the note is all of it: the box reads %r" % st["release_text"])
+        x, y, w, h = st["release_box"]
+        ed.xdo("mousemove", x + 16, y + h // 2)
+        ed.xdo("click", 5)
+        st = ed.wait(lambda st: st["tail_ms"] != -1, "the tail to step down")
+        ed.xdo("click", 4)
+        back = ed.wait(lambda st: st["tail_ms"] == -1, "the tail to step back up")
+        check(st["tail_ms"] == 1990 and st["release_text"] == "1990" and back["release_text"] == "all",
+              "scrolling over the box steps the tail 10 ms at a time, down from all of the "
+              "note and back")
+
+        # A key pressed again while its note plays out starts the note again
+        # from its attack: the playhead goes back to the start and into the
+        # loop, and what was playing out is no longer among the notes. With
+        # the computer key and all of the note for a tail, then with the
+        # mouse and a tail of a second.
+        ed.set_end_fade(5)
+        gx, gy = key_spot(ed.state(), "G3")
+        again = []
+        for by, tail_ms in (("comma", -1), ("mouse", 1000)):
+            if tail_ms > 0:
+                ed.set_tail(tail_ms)
+                ed.xdo("mousemove", gx, gy)
+
+            def down():
+                ed.xdo(*(("keydown", "comma") if by == "comma" else ("mousedown", 1)))
+
+            def up():
+                ed.xdo(*(("keyup", "comma") if by == "comma" else ("mouseup", 1)))
+
+            down()
+            try:
+                ed.wait(lambda st: st["held"] == [55] and st["note_pos"] > ls, "the key to sound")
+                time.sleep(0.7)
+                up()
+                ed.wait(lambda st: st["held"] == [] and st["notes"]
+                        and st["notes"][0][:2] == [55, "out"]
+                        and st["notes"][0][2] > le + (0.2 * rate if tail_ms < 0 else 0),
+                        "the note to be playing out")
+                time.sleep(0.1)
+                mid = ed.state()
+                down()
+                seen = watch(ed, lambda st: st["held"] == [55] and st["note_pos"] >= ls,
+                             "the note to start again and reach its loop")
+                time.sleep(0.6)
+                looping = ed.state()
+            finally:
+                up()
+            let_go = time.time()
+            played = watch(ed, lambda st: st["voices"] == 0 and st["held"] == [],
+                           "the second note to play out")
+            again.append((mid, [st for _, st in seen if st["held"] == [55]], looping,
+                          played[-1][0] - let_go,
+                          [st["notes"][0] for _, st in played if st["notes"] and st["held"] == []]))
+            time.sleep(0.3)
+        for (mid, struck, looping, took, heads), how in zip(again, ("its computer key", "the mouse")):
+            showing, late = once_shown(struck, lambda st: st["shown_phase"] == "held")
+            check(mid["voices"] == 1 and mid["shown_phase"] == "out"
+                  and mid["status"].startswith("Playing out G3") and mid["notes"][0][2] > ls,
+                  "the key is up and its note is playing out, %.3f s into the recording"
+                  % (mid["notes"][0][2] / rate))
+            first = struck[0]
+            check(first["note"] == 55 and first["note_pos"] < mid["notes"][0][2] - 0.2 * rate
+                  and first["note_pos"] < 0.3 * rate
+                  and all(b["note_pos"] >= a["note_pos"] for a, b in zip(struck, struck[1:]))
+                  and late <= 6 and showing[0]["shown_pos"] < ls
+                  and all(st["shown_note"] == 55 and st["status"].startswith("Playing G3")
+                          for st in showing),
+                  "pressed again with %s, the key starts its note again from the attack: the "
+                  "playhead is back at %.3f s and runs up into the loop" % (how, first["note_pos"] / rate))
+            check(all(sorted(n[1] for n in st["notes"]) in (["held"], ["cut", "held"])
+                      and all(n[0] == 55 for n in st["notes"]) for st in struck)
+                  and all(st["voices"] == 1 for st in struck if st["note_pos"] > 0.1 * rate),
+                  "what was playing out has given way to it: the key sounds the one note")
+            check(looping["held"] == [55] and ls <= looping["note_pos"] < le and looping["voices"] == 1,
+                  "and holds it in its loop")
+        _, _, _, took, heads = again[0]
+        check(heads[-1][2] > frames - 0.2 * rate and took > (frames - le) / rate - 0.15,
+              "let go again, the note plays out afresh, to the end of the recording (%.2f s)" % took)
+        _, _, _, took, heads = again[1]
+        again_n = rate
+        check(0.6 < took < 1.4 and all(h[1] == "out" and h[2] <= le + again_n for h in heads)
+              and le + again_n < frames - 0.05 * rate,
+              "and with a tail of a second, for a second from where it then is (%.2f s, the "
+              "playhead no further than %.3f s of %.3f s)"
+              % (took, max(h[2] for h in heads) / rate, frames / rate))
+        ed.set_tail(99999)
+
+        time.sleep(0.3)
+        ed.app.terminate()
+        ed.app.wait(timeout=5)
+        out = ed.captured_audio() if capture else None
+
+    if not capture:
+        return
+    # The recording as it is heard when it runs to its end: its last
+    # samples go down under the end fade, which is 5 ms to begin with.
+    src = end_faded(src, s["end_frames"])
+    notes = [out[a:b] for a, b in sounds(out, rate)]
+    check(len(notes) == 14, "what was heard is what was played, with silence between: three "
+          "notes played out, two together, one more played out, two that died away, one "
+          "silenced, one faded as it played out, three with a tail of 300 ms and two struck "
+          "again as they played out (%d)" % len(notes))
+
+    # The root key, let go in its loop: the note as recorded with its loop
+    # for as long as the key was down, and from there the rest of the
+    # recording, sample for sample, to its last sample.
+    root = [0.0] + list(notes[0])
+    start, i, passes, _ = follow_faded(root, src, rate, ls, le, lag)
+    if passes[-1][0] == 0:
+        passes.pop()  # let go short of the fade, it ran straight on through the loop end
+    tail = next((k for k in range(len(root)) if abs(root[-1 - k] - src[-2 - k]) >= 1e-6),
+                len(root))
+    check(len(passes) >= 4 and all(n > 0 for n, _, _ in passes),
+          "the root key held is the note as recorded: the attack once, then %d times round "
+          "the loop with its fade" % len(passes))
+    check(frames - le <= tail <= frames - ls + fade and i >= len(root) - tail - fade - 200,
+          "let go, it plays the rest of the recording from where it was, sample for sample, "
+          "down to the last, with the end fade over its last %d: the last %.3f s of what was "
+          "heard, from where the pass it was let go in began, are the last %.3f s of the "
+          "note, whose loop ends %.3f s before its end"
+          % (s["end_frames"], tail / rate, tail / rate, (frames - le) / rate))
+    step = max(abs(root[k] - root[k - 1]) for k in range(1, len(root)))
+    gap = len(root) - tail - i
+    if gap <= 0:
+        how = "what was heard before and after is one unbroken stretch of the recording"
+        dip = bump = 0.0
+    else:
+        # Let go while the loop was fading: what had faded in fades away
+        # again, at a level between those of the two sides of the fade.
+        how = "the loop fade it was in dies away over %d samples" % gap
+        heard = levels(root, i - 113, len(root) - tail, 113)
+        there = levels(src, le - fade - 226, le + 113, 113) \
+            + levels(src, ls - fade - 226, ls + 113, 113)
+        dip, bump = min(there) - min(heard), max(heard) - max(there)
+    check(step <= natural * 1.05 and dip < 1.0 and bump < 1.0,
+          "nothing clicks and nothing dips where it is let go: the steepest step is %.3f, in "
+          "the note %.3f, and %s" % (step, natural, how))
+    release = (frames - le) / rate
+
+    # A fifth above: the rest of the recording at the speed of a fifth.
+    ratio = 2 ** (7 / 12)
+    fifth = [0.0] + list(notes[1])
+    peak = max(abs(v) for v in fifth)
+    first, last = le + 60, frames - 60
+    best = None
+    for rounds in range(1, 14):
+        back = rounds * (le - ls)
+        a, b = math.ceil((first + back) / ratio), int((last + back) / ratio)
+        if b + 2 >= len(fifth):
+            continue
+        for late in (0, 1, 2):
+            worst = max(abs(fifth[k + late] - sped_up(src, k * ratio - back))
+                        for k in range(a, b, 7))
+            if best is None or worst < best[0]:
+                best = (worst, rounds, late, b - a)
+    worst, rounds, late, n = best
+    check(worst < 0.003 * peak and n > 0.6 * release * rate / ratio,
+          "a fifth above, let go after %d times round the loop, plays the rest of the "
+          "recording at the speed of a fifth: %.2f s of it, within %.3f%% of its peak"
+          % (rounds, n / rate, 100 * worst / peak))
+    cents = 1200 * math.log2(pitch_of(fifth, int(0.5 * rate), int(0.9 * rate), rate)
+                             / pitch_of(root, int(0.7 * rate), int(1.3 * rate), rate))
+    check(abs(cents - 700) < 1.0, "held, it sounded a fifth above the root: %.2f cents" % cents)
+
+    # Let go in its attack: the whole recording, once.
+    tap = notes[2]
+    check(len(tap) >= frames - 3
+          and all(abs(v - src[k + 1]) < 1e-6 for k, v in enumerate(tap)),
+          "the root key let go in its attack plays the whole recording once, sample for "
+          "sample (%.3f s)" % (len(tap) / rate))
+
+    # Set to Fade: the note with its loop, then gone within the fade length.
+    for k, ms in ((5, 60), (6, 400)):
+        note = [0.0] + list(notes[k])
+        start, i, passes, _ = follow_faded(note, src, rate, ls, le, lag)
+        died = (len(note) - i) * 1000 / rate
+        check(len(passes) >= 2 and 0.5 * ms < died <= ms + 0.2,
+              "set to Fade with a fade length of %d ms, the note let go dies away in %.0f ms"
+              % (ms, died))
+    silenced, faded = notes[7], notes[8]
+    check(len(silenced) < 1.9 * rate and len(faded) < 3.0 * rate,
+          "the silenced key and the note faded as it played out were not heard to their "
+          "ends: %.2f s, where the note played out lasts %.1f s at least, and %.2f s an "
+          "octave down, where it lasts %.1f s"
+          % (len(silenced) / rate, frames / rate, len(faded) / rate, 2 * frames / rate))
+
+    # The tail of 300 ms. What was heard last is 300 ms of the recording
+    # from where the note was when its key came up, and no more of it, with
+    # the end fade ending there: over its last 5 ms, and then, set to 500
+    # ms, which is longer than the tail, over all of it. Told from 600
+    # samples in, by when a loop fade the key was let go in has died away.
+    recorded = [x / 32768.0 for x in data]
+
+    def tail_from(note, gain):
+        for short in (0, 1, 2):  # the last samples heard can be nothing
+            base = len(note) - tail_n + short
+            for p in range(ls - 10, le + 10):
+                if all(abs(note[base + k] - recorded[p + k] * gain(k)) < 1e-6
+                       for k in range(600, tail_n - short)):
+                    return p
+        return None
+
+    n = round(0.005 * rate)
+    plain, long = [0.0] + list(notes[9]), [0.0] + list(notes[10])
+    p = tail_from(plain, lambda k: min(1.0, (tail_n - k) / (n + 1)))
+    check(p is not None and p + tail_n < frames - 0.5 * rate,
+          "with a tail of 300 ms the root key let go plays %d samples more of the recording, "
+          "from %.3f s to %.3f s of its %.3f s, sample for sample, the last %d of them under "
+          "the end fade, which ends there" % (tail_n, (p or 0) / rate, ((p or 0) + tail_n) / rate,
+                                              frames / rate, n))
+    q = tail_from(long, lambda k: (tail_n - k) / (tail_n + 1))
+    check(q is not None,
+          "with the end fade at 500 ms, longer than the tail, the note is faded over the "
+          "whole of its tail, from the level it has when the key comes up to nothing 300 ms "
+          "on (from %.3f s of the recording)" % ((q or 0) / rate))
+    for name, note in (("5 ms", plain), ("500 ms", long), ("500 ms, a fifth above",
+                                                            [0.0] + list(notes[11]))):
+        step = max(abs(b - a) for a, b in zip(note[-tail_n:] + [0.0], note[-tail_n + 1:] + [0.0, 0.0]))
+        ratio = 2 ** (7 / 12) if "fifth" in name else 1
+        check(step <= natural * ratio * 1.05,
+              "the tail ends without a click with an end fade of %s (largest step %.3f, in "
+              "the note %.3f)" % (name, step, natural * ratio))
+
+    # The key pressed again while its note played out. What was heard is
+    # one sound: the note and its loop, the recording from where the key
+    # came up, and then, where the key went down again, the note from its
+    # first sample, with what was left of the first dying away under its
+    # first 10 ms; from there on it is the key played on its own.
+    give = rate // 100
+    for k, how, whole in ((12, "its computer key", True), (13, "the mouse", False)):
+        note = [0.0] + list(notes[k])
+        _, i, passes, _ = follow_faded(note, src, rate, ls, le, lag)
+        at = next((r for r in range(i, len(note) - give - 3000)
+                   if all(abs(note[r + give + j] - recorded[give + j]) < 1e-6
+                          for j in range(3000))), None)
+        check(len(passes) >= 2 and at is not None,
+              "pressed again with %s as it played out, the key plays the note from its first "
+              "sample: from 10 ms after it went down, %.3f s into what was heard, the "
+              "recording from 10 ms in, sample for sample" % (how, (at or 0) / rate))
+        if at is None:
+            continue
+        was = next((p for p in range(ls, frames - give)
+                    if all(abs(note[at - 1 - j] - recorded[p - 1 - j]) < 1e-6 for j in range(600))),
+                   None)
+        check(was is not None and (whole or was + give < le + again_n - s["end_frames"])
+              and (not whole or le < was < frames - 0.3 * rate),
+              "until then the first note was playing out, as recorded: it had got to %.3f s "
+              "of the recording, with %s still to come"
+              % ((was or 0) / rate, "%.3f s of it" % ((frames - (was or 0)) / rate) if whole
+                 else "more of its tail"))
+        if was is None:
+            continue
+        worst = max(abs(note[at + j] - (recorded[j] + ((give - j) / give) ** 2 * recorded[was + j]))
+                    for j in range(give))
+        step = max(abs(note[j] - note[j - 1]) for j in range(at - 100, at + 2 * give))
+        check(worst < 1e-5 and step <= natural * 1.05,
+              "what was left of the first note dies away in 10 ms under the attack of the "
+              "second, and is gone, without a click (within %.1g; largest step %.3f, in the "
+              "note %.3f)" % (worst, step, natural))
+        second = src[:give] + note[at + give:]
+        _, i, passes, _ = follow_faded(second, src, rate, ls, le, lag)
+        if passes and passes[-1][0] == 0:
+            passes.pop()
+        rest = len(second) - i
+        if whole:
+            tail = next((j for j in range(len(second)) if abs(second[-1 - j] - src[-2 - j]) >= 1e-6),
+                        len(second))
+            check(len(passes) >= 2 and frames - le <= tail <= frames - ls + fade,
+                  "from there it is the key played on its own: the note from its start, %d "
+                  "times round the loop, and let go the rest of the recording to its end "
+                  "(%.3f s)" % (len(passes), tail / rate))
+        else:
+            check(len(passes) >= 2 and again_n - (le - ls) - fade <= rest <= again_n + fade,
+                  "from there it is the key played on its own: the note from its start, %d "
+                  "times round the loop, and let go a second more of the recording from "
+                  "where it was in the loop (it ends %.3f s after its last pass would have)"
+                  % (len(passes), rest / rate))
+
+
+def end_faded(src, n):
+    """The recording as it is heard when the playhead runs on to its end:
+    each of its last n samples at left / (n + 1) of its level, where `left`
+    counts the samples to the end, that one among them."""
+    whole = len(src)
+    return [v * min(1.0, (whole - k) / (n + 1)) for k, v in enumerate(src)]
+
+
+def test_end_fade(data):
+    """A note that stops short, at full level, played to its end with
+    looping off: its last samples must be faded over the end fade, which has
+    a length of its own, apart from the loop fade. Under Play, under a held
+    key and for a key let go to play out; and a loop that comes round at the
+    end of the recording must not be touched."""
+    # The reed cut off in mid note, on a sample well away from zero.
+    cut = max(range(29900, 30100), key=lambda k: abs(data[k])) + 1
+    src = [x / 32768.0 for x in data[:cut]]
+    natural = max(abs(src[i] - src[i - 1]) for i in range(1, cut))
+    tmp = tempfile.mkdtemp(prefix="loopbench-end-")
+    path = os.path.join(tmp, "short.wav")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(22050)
+        w.writeframes(struct.pack("<%dh" % cut, *data[:cut]))
+    try:
+        with Editor(path=path, capture_audio=True) as ed:
+            s = ed.state()
+            capture = s["audio"] == "disk"
+            if not capture:
+                print("skip end fade audio checks: this SDL build cannot capture audio to a file")
+            rate = s["rate"]
+            eb = s["end_box"]
+            check(s["frames"] == cut and s["end_ms"] == 5 and s["end_frames"] == round(0.005 * rate)
+                  and s["fade_ms"] == 20 and eb[1] + eb[3] <= s["wave"][1] and eb[2] > 60,
+                  "the end fade has a box of its own, in the bar beside Loop, and is %g ms to "
+                  "begin with; the loop fade is %g ms" % (s["end_ms"], s["fade_ms"]))
+
+            def play_to_end(what):
+                ed.key("space")
+                ed.wait(lambda st: st["playing"], "playback of %s to start" % what)
+                ed.wait(lambda st: not st["playing"], "%s to play to its end" % what)
+                time.sleep(0.3)
+
+            # Loop off, and Play from the start to the end: with the end
+            # fade it opens with, then a longer one, then none.
+            ed.xdo("mousemove", round(ed.frame_x(1000)), round(ed.wave_y(0.3)))
+            ed.key("ctrl+l")
+            ed.wait(lambda st: not st["loop_on"], "looping to be turned off")
+            play_to_end("the note")
+            st = ed.set_end_fade(40)
+            check(st["end_frames"] == round(0.04 * rate) and st["fade_ms"] == 20
+                  and st["fade_frames"] == s["fade_frames"] and not st["modified"],
+                  "a number typed into the end fade box is the end fade, 40 ms; the loop fade "
+                  "stays at 20 ms and the note has nothing to save")
+            px = ed.pixels()
+            if px:
+                y = st["wave"][1] + 30
+                inside = px(ed.frame_x(cut - st["end_frames"] // 4), y)
+                before = px(ed.frame_x(cut - 2 * st["end_frames"]), y)
+                check(sum(inside) > sum(before) + 30,
+                      "the stretch it fades is marked at the end of the waveform (%r against "
+                      "%r)" % (inside, before))
+            play_to_end("the note with a longer end fade")
+            st = ed.set_fade(30)
+            check(st["end_ms"] == 40 and st["end_frames"] == round(0.04 * rate),
+                  "setting the loop fade to 30 ms leaves the end fade at 40 ms")
+            ed.set_fade(20)
+            x, y, w, h = st["end_box"]
+            ed.xdo("mousemove", x + 16, y + h // 2)
+            ed.xdo("click", 5)
+            ed.wait(lambda st: st["end_ms"] == 39, "the end fade to step down")
+            ed.xdo("click", 4)
+            st = ed.wait(lambda st: st["end_ms"] == 40, "the end fade to step up")
+            check(not st["end_typing"], "scrolling over the box steps it a millisecond at a time")
+            ed.set_end_fade(0)
+            play_to_end("the note without an end fade")
+
+            # A held key with looping off runs to the end as well.
+            ed.set_end_fade(5)
+            ed.xdo("keydown", "comma")
+            ed.wait(lambda st: st["held"] == [st["root"]] and st["voices"] == 1, "the root key")
+            st = ed.wait(lambda st: st["voices"] == 0 and st["shown_note"] == -1,
+                         "the held note to reach its end")
+            check(st["held"] == [st["root"]], "with looping off a held key plays to the end of "
+                  "the note and stops there, still down")
+            ed.xdo("keyup", "comma")
+            time.sleep(0.3)
+
+            # And a key let go to play out, with looping on.
+            ed.key("ctrl+l")
+            ed.wait(lambda st: st["loop_on"], "looping to be turned on")
+            ed.xdo("keydown", "comma")
+            ed.wait(lambda st: st["voices"] == 1, "the root key")
+            ed.xdo("keyup", "comma")
+            ed.wait(lambda st: st["voices"] == 0 and st["held"] == [], "it to play out")
+            time.sleep(0.3)
+
+            # A loop that ends where the recording does comes round: no end
+            # fade there, however long it is set.
+            ed.set_end_fade(40)
+            st = ed.drag_marker("end", cut + 2000, shift=True)
+            check(st["loop_end"] == cut, "the loop end can be taken to the end of the recording")
+            ls = st["loop_start"]
+            ed.set_release("fade")
+            ed.xdo("keydown", "comma")
+            ed.wait(lambda st: st["voices"] == 1, "the root key")
+            seen, deadline = [], time.time() + 2.6
+            while time.time() < deadline:
+                seen.append(ed.state())
+                time.sleep(0.03)
+            wraps = sum(b["note_pos"] < a["note_pos"] for a, b in zip(seen, seen[1:]))
+            check(wraps >= 2 and all(st["voices"] == 1 for st in seen),
+                  "held with the loop running to the end of the recording, the note comes "
+                  "round (%d times in 2.6 s)" % wraps)
+            ed.xdo("keyup", "comma")
+            ed.wait(lambda st: st["voices"] == 0, "it to die away")
+
+            time.sleep(0.3)
+            ed.app.terminate()
+            ed.app.wait(timeout=5)
+            out = ed.captured_audio() if capture else None
+    finally:
+        os.unlink(path)
+        os.rmdir(tmp)
+
+    if not capture:
+        return
+    notes = [out[a:b] for a, b in sounds(out, rate)]
+    check(len(notes) == 6, "what was heard is the note played to its end three times, a held "
+          "key, a key let go and a key held in its loop (%d)" % len(notes))
+
+    def heard_as(note, want):
+        return len(note) >= cut - 3 and len(note) <= cut \
+            and all(abs(v - want[k + 1]) < 1e-6 for k, v in enumerate(note))
+
+    def last_step(note):
+        tail = list(note[-600:]) + [0.0]
+        return max(abs(b - a) for a, b in zip(tail, tail[1:]))
+
+    last = abs(src[-1])
+    for k, ms in ((0, 5), (1, 40)):
+        n = round(ms * rate / 1000)
+        check(heard_as(notes[k], end_faded(src, n)) and last_step(notes[k]) <= natural * 1.05,
+              "with looping off and an end fade of %d ms, Play gives the note as recorded up "
+              "to its last %d samples, which fade out to nothing: no step there larger than "
+              "the note's own (%.3f, in the note %.3f), where the recording stops at %.2f of "
+              "full scale" % (ms, n, last_step(notes[k]), natural, last))
+    check(heard_as(notes[2], src) and abs(last_step(notes[2]) - last) < 1e-6 and last > 0.3,
+          "with the end fade at 0 the note is played as recorded to its last sample, and "
+          "ends on the step it has there (%.2f of full scale)" % last_step(notes[2]))
+    five = end_faded(src, round(0.005 * rate))
+    check(heard_as(notes[3], five) and last_step(notes[3]) <= natural * 1.05,
+          "a key held with looping off ends the same way: the note as recorded, its last "
+          "5 ms faded (largest step there %.3f)" % last_step(notes[3]))
+    check(heard_as(notes[4], five) and last_step(notes[4]) <= natural * 1.05,
+          "and so does a key let go to play out, with looping on (largest step there %.3f)"
+          % last_step(notes[4]))
+    held = notes[5]
+    there = levels(held, int(0.3 * rate), len(held) - int(0.1 * rate) - 113, 113)
+    check(len(held) > 2.5 * rate and max(there) - min(there) < 6.0,
+          "the note held round a loop that ends where the recording does is not faded there, "
+          "with the end fade at 40 ms: its level stays within %.1f dB over %.1f s"
+          % (max(there) - min(there), len(held) / rate))
+
+
 def with_key_range(path, low, high):
     """Writes a copy of the fixture that names the keys it is played on."""
     with open(FIXTURE, "rb") as f:
@@ -2042,7 +2850,7 @@ def test_key_range(data):
     silent to the mouse and to the computer keyboard, while the keys from one
     to the other play as before."""
     with Editor(capture_audio=True) as ed:
-        s = ed.state()
+        s = ed.set_release("fade")
         capture = s["audio"] == "disk"
         if not capture:
             print("skip key range audio checks: this SDL build cannot capture audio to a file")
@@ -2091,6 +2899,9 @@ def test_key_range(data):
                   "and the black keys outside it (%r against %r)" % (dim, lit))
 
         def silent(what, wait=0.5):
+            # The playhead goes with a note for as long as it dies away.
+            ed.wait(lambda st: st["voices"] == 0 and st["shown_note"] == -1,
+                    "the note before to be gone", timeout=2.0)
             deadline = time.time() + wait
             while time.time() < deadline:
                 now = ed.state()
@@ -2254,7 +3065,7 @@ def test_shorten_under_key(data):
     period = 113
     played = []
     with Editor(capture_audio=True) as ed:
-        s = ed.state()
+        s = ed.set_release("fade")
         rate = s["rate"]
         capture = s["audio"] == "disk"
         for name, note, fade_ms in (("comma", 55, 0), ("w", 62, 20)):
@@ -2357,6 +3168,8 @@ def test_shorten_under_key(data):
 def main():
     data = read_mono(FIXTURE)
     test_keyboard(data)
+    test_release(data)
+    test_end_fade(data)
     test_key_range(data)
     test_shorten_under_key(data)
     test_audio_stream(data)

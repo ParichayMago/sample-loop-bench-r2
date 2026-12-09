@@ -14,9 +14,11 @@ void engine_init(Engine *e, const float *left, const float *right, int channels,
     e->frames = frames;
     e->rate = rate;
     e->loop_end = frames;
+    e->end_at = frames;
     e->wrap_at = frames;
     e->loop_on = true;
     e->fade_len = rate / 200 > 1 ? rate / 200 : 1; /* 5 ms */
+    e->end_level = 1;
 }
 
 static int64_t clamp_pos(const Engine *e, int64_t pos)
@@ -47,6 +49,7 @@ static void leave_tail(Engine *e)
         e->tail_left = e->fade_len - e->fade_in_left;
         e->tail_out = 1;
         e->tail_in = 0;
+        e->tail_level = e->end_level;
         e->tail_off = e->tail_xoff = 0;
         if (e->xf_len) {
             e->tail_xpos = e->xf_pos;
@@ -55,12 +58,37 @@ static void leave_tail(Engine *e)
         }
     }
     e->xf_len = 0;
+    e->end_on = false;
+    e->end_level = 1;
+}
+
+/* The level the end fade has the frame about to be played at. */
+static float end_level(Engine *e)
+{
+    int64_t left = e->end_at - e->pos;
+    bool coming_round = e->loop_on && e->pos < e->wrap_at;
+    if (e->end_fade > 0 && !coming_round && left <= e->end_fade) {
+        if (!e->end_on) {
+            e->end_on = true;
+            e->end_span = left + 1;
+            e->end_base = e->end_level;
+        }
+        e->end_level = e->end_base * (float)left / (float)e->end_span;
+    } else {
+        e->end_on = false;
+        if (e->end_level < 1) {
+            e->end_level += 1.0f / (float)e->fade_len;
+            if (e->end_level > 1) e->end_level = 1;
+        }
+    }
+    return e->end_level;
 }
 
 void engine_play(Engine *e, int64_t from)
 {
     leave_tail(e);
     e->pos = clamp_pos(e, from);
+    e->end_at = e->frames;
     e->wrap_at = e->loop_end;
     e->wrap_to = e->loop_start;
     e->fade_in_left = e->pos > 0 ? e->fade_len : 0; /* keep the note's own attack intact */
@@ -138,9 +166,21 @@ void engine_set_loop(Engine *e, int64_t loop_start, int64_t loop_end)
     }
 }
 
+void engine_end_in(Engine *e, int64_t frames)
+{
+    int64_t at = frames < e->frames - e->pos ? e->pos + (frames > 1 ? frames : 1) : e->frames;
+    engine_set_loop_on(e, false);
+    if (at == e->end_at)
+        return;
+    e->end_at = at;
+    e->end_on = false; /* a fade that had begun goes on from its level, to there */
+}
+
 void engine_set_loop_on(Engine *e, bool on)
 {
     e->loop_on = on;
+    if (on)
+        e->end_at = e->frames;
     if (!on && e->xf_len && !e->xf_dying) {
         /* The pass will not wrap after all: let go of the stretch being
          * faded in, and of the wrap point the blend was holding on to. */
@@ -155,6 +195,11 @@ void engine_set_loop_on(Engine *e, bool on)
 void engine_set_fade(Engine *e, int64_t frames)
 {
     e->xfade = frames > 0 ? frames : 0;
+}
+
+void engine_set_end_fade(Engine *e, int64_t frames)
+{
+    e->end_fade = frames > 0 ? frames : 0;
 }
 
 int64_t engine_fade_len(int64_t want, int64_t loop_start, int64_t loop_end)
@@ -412,7 +457,7 @@ void engine_render(Engine *e, float *out, int frames)
         float v[2] = {0, 0};
 
         if (e->tail_left > 0) {
-            float g = (float)e->tail_left / (float)e->fade_len;
+            float g = e->tail_level * (float)e->tail_left / (float)e->fade_len;
             for (int c = 0; c < nch; c++) {
                 float a = e->tail_pos >= e->frames ? 0
                           : e->tail_off ? engine_read(e->ch[c], e->frames, e->tail_pos + e->tail_off)
@@ -473,9 +518,9 @@ void engine_render(Engine *e, float *out, int frames)
                     e->xf_len = 0;
             }
 
-            float g = 1.0f;
+            float g = end_level(e);
             if (e->fade_in_left > 0) {
-                g = 1.0f - (float)e->fade_in_left / (float)e->fade_len;
+                g *= 1.0f - (float)e->fade_in_left / (float)e->fade_len;
                 e->fade_in_left--;
             }
             if (e->xf_len && e->xf_lag) {
@@ -512,10 +557,12 @@ void engine_render(Engine *e, float *out, int frames)
                 /* The loop may have been moved since, to end before that. */
                 if (e->pos >= e->loop_end)
                     come_round(e);
-            } else if (e->pos >= e->frames) {
+            } else if (e->pos >= e->end_at) {
                 e->playing = false;
-                e->pos = e->frames;
+                e->pos = e->end_at;
                 e->xf_len = 0;
+                e->end_on = false;
+                e->end_level = 1;
             }
         }
 

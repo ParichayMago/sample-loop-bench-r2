@@ -57,7 +57,22 @@ typedef struct {
     int64_t tail_pos, tail_xpos;
     double tail_off, tail_xoff; /* how far a glide had the two off those places */
     float tail_out, tail_in; /* levels of the two in the tail, when a blend was cut off */
+    float tail_level;        /* how far the end fade had it down by then */
     int tail_left;
+
+    /* End fade. A playhead that is not going to come round, because looping
+     * is off or it is past the loop, runs on to the end of the recording,
+     * and the last frames of the recording are faded out, so that one that
+     * stops short does not end on a click. It has nothing to do with the
+     * loop fade, and a loop that comes round is never touched by it, where
+     * ever it ends; see engine_set_end_fade. */
+    int64_t end_fade;  /* length asked for, in frames; 0 leaves the end as recorded */
+    int64_t end_at;    /* where the playhead stops: the end of the recording, or the
+                        * place short of it that engine_end_in set */
+    bool end_on;       /* the fade is under way */
+    int64_t end_span;  /* frames there were to the end when it began, and one */
+    float end_base;    /* the level it began from */
+    float end_level;   /* the level it has the note at */
 } Engine;
 
 void engine_init(Engine *e, const float *left, const float *right, int channels,
@@ -79,11 +94,35 @@ void engine_seek(Engine *e, int64_t pos);
  * loop has by then. A playhead that is not on its way round, past the loop
  * when it was last set or with looping off, is left to play on. */
 void engine_set_loop(Engine *e, int64_t loop_start, int64_t loop_end);
+/* Turned on, the note is held in its loop again, and where engine_end_in
+ * had it stop is forgotten. */
 void engine_set_loop_on(Engine *e, bool on);
+/* Has the playhead leave its loop and stop `frames` further on, having
+ * played that many more, or at the end of the recording if that comes
+ * first. The end fade ends there, as it would at the end of the recording:
+ * what is played of those frames is the recording up to the fade and then
+ * the fade, and with fewer frames to go than the fade is long, the note is
+ * faded from the level it has over those there are. Playing from another
+ * place, or turning looping on again, undoes it. */
+void engine_end_in(Engine *e, int64_t frames);
 
 /* Sets how long the end of the loop blends into the loop start, in frames.
  * Takes effect on the pass being played unless it is already blending. */
 void engine_set_fade(Engine *e, int64_t frames);
+/* Sets how long the end of the recording takes to fade out when the playhead
+ * runs on to it rather than coming round, in frames; 0, which an engine
+ * begins with, plays the end as recorded. The frame that has `left` frames
+ * to the end, itself among them, is played at left / (frames + 1) of its
+ * level once left <= frames: all but full for the first of them, and all
+ * but nothing for the last.
+ *
+ * A playhead that comes to be on its way to the end when it is already
+ * within that many frames of it, because looping was turned off there or
+ * the fade was made longer, is faded from the level it has over the frames
+ * that are left. One that is no longer on its way to the end, because
+ * looping was turned on again, comes back up to full level over the 5 ms of
+ * the engine's short fade. */
+void engine_set_end_fade(Engine *e, int64_t frames);
 /* The fade a loop can actually have: no longer than the loop, and no longer
  * than the part of the note before the loop start, which is what fades in. */
 int64_t engine_fade_len(int64_t want, int64_t loop_start, int64_t loop_end);

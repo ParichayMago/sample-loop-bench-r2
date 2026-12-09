@@ -165,30 +165,55 @@ void keys_init(Keys *k, int rate)
     if (!kern_built)
         kern_build();
     memset(k, 0, sizeof *k);
+    k->mode = KEYS_PLAY_OUT;
+    k->tail = -1;
     k->release = rate * 6 / 100 > 1 ? rate * 6 / 100 : 1; /* 60 ms */
+    k->cut = rate / 100 > 1 ? rate / 100 : 1;             /* 10 ms */
     k->limit = 1;
     k->hold = rate / 4;
     k->recover = (float)pow(2, 2.0 / rate); /* 12 dB a second */
 }
 
+/* Of two notes, the one that gives way first: one whose key has been let go
+ * before one that is held, and of two alike the one let go, or pressed,
+ * longer ago. */
+static bool gives_way_first(const Voice *a, const Voice *b)
+{
+    return a->held == b->held ? a->order < b->order : !a->held;
+}
+
 void keys_note_on(Keys *k, const Engine *like, int note, double ratio)
 {
-    /* A voice that is free, or else the one that has been dying away the
-     * longest, or else the oldest. */
-    Voice *v = NULL;
-    for (int i = 0; i < KEYS_VOICES && !(v && !v->on); i++) {
+    /* What is still playing out from the same key gives way to it: the key
+     * plays its note afresh, not a second one over the rest of the first. */
+    for (int i = 0; i < KEYS_SLOTS; i++) {
         Voice *c = &k->v[i];
-        if (!v || !c->on || (c->held == v->held ? c->order < v->order : !c->held))
+        if (c->on && c->note == note && c->out && !c->rel_len && !c->cut_len)
+            c->cut_left = c->cut_len = k->cut;
+    }
+
+    /* A voice that is free. There is one, unless more notes than there are
+     * spare voices have had to give way within the few milliseconds that
+     * takes; then the one that has all but done so, and failing that the
+     * first to give way. */
+    Voice *v = NULL;
+    for (int i = 0; i < KEYS_SLOTS && !(v && !v->on); i++) {
+        Voice *c = &k->v[i];
+        if (!v || !c->on ||
+            (c->cut_len ? !v->cut_len || c->cut_left < v->cut_left
+                        : !v->cut_len && gives_way_first(c, v)))
             v = c;
     }
 
     engine_init(&v->eng, like->ch[0], like->ch[1], like->channels, like->frames, like->rate);
     engine_set_fade(&v->eng, like->xfade);
+    engine_set_end_fade(&v->eng, like->end_fade);
     engine_set_loop(&v->eng, like->loop_start, like->loop_end);
     engine_set_loop_on(&v->eng, like->loop_on);
     engine_play(&v->eng, 0);
     k->channels = like->channels;
     v->on = v->held = true;
+    v->out = false;
     v->note = note;
     v->order = ++k->order;
     v->ratio = ratio > 0 ? ratio : 1;
@@ -196,56 +221,132 @@ void keys_note_on(Keys *k, const Engine *like, int note, double ratio)
     v->got = 0;
     v->have = v->quiet = 0;
     v->rel_left = v->rel_len = 0;
+    v->cut_left = v->cut_len = 0;
+
+    /* One note more than can sound at once: one gives way to it. */
+    Voice *first = NULL;
+    int sounding = 0;
+    for (int i = 0; i < KEYS_SLOTS; i++) {
+        Voice *c = &k->v[i];
+        if (!c->on || c->cut_len)
+            continue;
+        sounding++;
+        if (c != v && (!first || gives_way_first(c, first)))
+            first = c;
+    }
+    if (sounding > KEYS_VOICES && first) {
+        first->held = false;
+        first->cut_left = first->cut_len = k->cut;
+    }
 }
 
-static void voice_release(Voice *v, int frames)
+/* Lets go of a note: it plays out, or dies away over `fade` frames. */
+static void voice_release(Keys *k, Voice *v, bool play_out, int fade)
 {
     if (!v->on || !v->held)
         return;
     v->held = false;
-    v->rel_left = v->rel_len = frames;
+    v->order = ++k->order;
+    if (play_out) {
+        v->out = true;
+        engine_set_loop_on(&v->eng, false);
+        if (k->tail >= 0) {
+            /* What the engine has played beyond where the note is heard to
+             * be is part of the tail already. */
+            int64_t ahead = v->ratio == 1 ? 0 : v->got - (int64_t)floor(v->at);
+            if (k->tail > ahead)
+                engine_end_in(&v->eng, k->tail - ahead);
+            else
+                engine_stop(&v->eng);
+        }
+    } else {
+        v->rel_left = v->rel_len = fade;
+    }
+}
+
+void keys_set_release(Keys *k, int mode, int fade)
+{
+    k->mode = mode == KEYS_FADE ? KEYS_FADE : KEYS_PLAY_OUT;
+    k->release = fade > 1 ? fade : 1;
+    if (k->mode != KEYS_FADE)
+        return;
+    for (int i = 0; i < KEYS_SLOTS; i++) {
+        Voice *v = &k->v[i];
+        if (v->on && v->out && !v->rel_len)
+            v->rel_left = v->rel_len = k->release;
+    }
+}
+
+void keys_set_tail(Keys *k, int64_t frames)
+{
+    k->tail = frames < 0 ? -1 : frames;
 }
 
 void keys_note_off(Keys *k, int note)
 {
-    for (int i = 0; i < KEYS_VOICES; i++)
+    for (int i = 0; i < KEYS_SLOTS; i++)
         if (k->v[i].note == note)
-            voice_release(&k->v[i], k->release);
+            voice_release(k, &k->v[i], k->mode == KEYS_PLAY_OUT, k->release);
 }
 
 void keys_all_off(Keys *k)
 {
-    for (int i = 0; i < KEYS_VOICES; i++)
-        voice_release(&k->v[i], k->release);
+    for (int i = 0; i < KEYS_SLOTS; i++)
+        voice_release(k, &k->v[i], k->mode == KEYS_PLAY_OUT, k->release);
+}
+
+void keys_note_drop(Keys *k, int note)
+{
+    for (int i = 0; i < KEYS_SLOTS; i++)
+        if (k->v[i].note == note)
+            voice_release(k, &k->v[i], false, k->release);
 }
 
 void keys_set_loop(Keys *k, int64_t loop_start, int64_t loop_end)
 {
-    for (int i = 0; i < KEYS_VOICES; i++)
+    for (int i = 0; i < KEYS_SLOTS; i++)
         if (k->v[i].on)
             engine_set_loop(&k->v[i].eng, loop_start, loop_end);
 }
 
 void keys_set_loop_on(Keys *k, bool on)
 {
-    for (int i = 0; i < KEYS_VOICES; i++)
-        if (k->v[i].on)
+    for (int i = 0; i < KEYS_SLOTS; i++)
+        if (k->v[i].on && !k->v[i].out)
             engine_set_loop_on(&k->v[i].eng, on);
 }
 
 void keys_set_fade(Keys *k, int64_t frames)
 {
-    for (int i = 0; i < KEYS_VOICES; i++)
+    for (int i = 0; i < KEYS_SLOTS; i++)
         if (k->v[i].on)
             engine_set_fade(&k->v[i].eng, frames);
+}
+
+void keys_set_end_fade(Keys *k, int64_t frames)
+{
+    for (int i = 0; i < KEYS_SLOTS; i++)
+        if (k->v[i].on)
+            engine_set_end_fade(&k->v[i].eng, frames);
 }
 
 const Voice *keys_newest(const Keys *k)
 {
     const Voice *v = NULL;
-    for (int i = 0; i < KEYS_VOICES; i++) {
+    for (int i = 0; i < KEYS_SLOTS; i++) {
         const Voice *c = &k->v[i];
         if (c->on && c->held && (!v || c->order > v->order))
+            v = c;
+    }
+    return v;
+}
+
+const Voice *keys_shown(const Keys *k)
+{
+    const Voice *v = keys_newest(k);
+    for (int i = 0; i < KEYS_SLOTS && !(v && v->held); i++) {
+        const Voice *c = &k->v[i];
+        if (c->on && !c->cut_len && (!v || c->order > v->order))
             v = c;
     }
     return v;
@@ -254,7 +355,7 @@ const Voice *keys_newest(const Keys *k)
 int keys_sounding(const Keys *k)
 {
     int n = 0;
-    for (int i = 0; i < KEYS_VOICES; i++)
+    for (int i = 0; i < KEYS_SLOTS; i++)
         n += k->v[i].on;
     return n;
 }
@@ -264,15 +365,24 @@ static bool engine_silent(const Engine *e)
     return !e->playing && e->tail_left <= 0;
 }
 
-/* The level of a note that is dying away, and one frame less of it. */
+/* The level of a note for its next frame: full, unless it is dying away or
+ * giving way to a newer note, and then one frame less is left of that. */
 static float voice_gain(Voice *v)
 {
-    if (v->held)
-        return 1;
-    float t = (float)v->rel_left / (float)v->rel_len;
-    if (--v->rel_left <= 0)
-        v->on = false;
-    return t * t;
+    float g = 1;
+    if (v->rel_len) {
+        float t = (float)v->rel_left / (float)v->rel_len;
+        if (--v->rel_left <= 0)
+            v->on = false;
+        g = t * t;
+    }
+    if (v->cut_len) {
+        float t = (float)v->cut_left / (float)v->cut_len;
+        if (--v->cut_left <= 0)
+            v->on = false;
+        g *= t * t;
+    }
+    return g;
 }
 
 #define CHUNK 256
@@ -372,7 +482,7 @@ void keys_mix(Keys *k, float *out, int frames)
 {
     int nch = k->channels;
     bool any = false;
-    for (int i = 0; i < KEYS_VOICES; i++) {
+    for (int i = 0; i < KEYS_SLOTS; i++) {
         if (!k->v[i].on)
             continue;
         any = true;
