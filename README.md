@@ -6,7 +6,9 @@ Open a recorded note, drag the loop start and end markers over its waveform, and
 listen to the loop repeat while you move them. Hold the note and nudge either
 marker a sample at a time until the held part is in tune. A fade across the
 loop point brings a held note back round without a click, and without a gap
-while the loop is still out of step.
+while the loop is still out of step. A keyboard along the bottom plays the
+looped note at the pitch of each key, from a root note that plays it as
+recorded.
 
 fixtures/reed.wav is an original mono 22050 Hz sustained reed-like note with an attack and release.
 
@@ -192,10 +194,10 @@ their first two.
     the box.
   - The fade is part of playback in the editor. It is not stored in saved
     files, which hold the recording unchanged and the loop points.
-- Turn **Loop** off (L) to let the note play out through its release. If it is
+- Turn **Loop** off (Ctrl+L) to let the note play out through its release. If it is
   blending at that moment, what had faded in fades away again.
 - Scroll to zoom around the pointer, Shift+scroll to move sideways, or drag in
-  the overview strip at the top. **Zoom to Loop** (Z) and **Show All** (F) jump
+  the overview strip at the top. **Zoom to Loop** (Ctrl+Z) and **Show All** (Ctrl+F) jump
   between the loop and the whole note.
 - The **Loop seam** panel shows the last samples of the loop running into its
   first samples. The faint lines show what the recording itself did next; when
@@ -207,9 +209,88 @@ their first two.
   match of the loop as it stands, how far the pitch of the held loop is from
   the recorded note, and the step left at the seam, which a fade brings
   close to nothing however well the loop matches.
-- **Save As…** (Ctrl+S) writes a WAV with the loop points stored in a standard
-  `smpl` chunk, which samplers read. The audio is copied unchanged. Loop points
-  already in a file are shown when it is opened.
+- **The keyboard** along the bottom plays the looped note as an instrument.
+  Press a key with the mouse, or with the computer keyboard, and the note
+  sounds at the pitch of that key: the attack when the key goes down, then
+  the loop, holding for as long as the key is down. Let go and it dies away
+  in 60 ms.
+  - Each key is labelled with its note name, C4 being middle C. The keys
+    shown are the octave of the root and the octaves either side of it: five
+    octaves in a window of the usual width, four in a narrow one.
+  - **Root note**, to the left of the keyboard, says which key plays the note
+    as it was recorded. That key is tinted blue and pointed out above the
+    keys. Every other key plays the note higher or lower by as many
+    semitones as it lies from the root, in equal temperament: a fifth above
+    the root is seven keys up and sounds a fifth above it, an octave is
+    twelve. Set it with the − and + buttons, the scroll wheel over the box,
+    or click the note and type one, such as `G3`, `F#2` or `Bb4`, then Enter
+    (Esc puts the old one back). A note typed without its octave is the one
+    of that name nearest to the root there is.
+  - **Low key** and **High key**, under the root note, bound the keys that
+    play: the keys from the low key to the high key sound, and every key
+    below the low key or above the high key is dimmed and silent, to the
+    mouse and to the computer keyboard alike. They are set as the root note
+    is, with − and +, the scroll wheel, or a typed note. Neither goes past
+    the other: the low key stops at the high key, and a note typed beyond it
+    is taken as the high key itself, so the least the range can be is one
+    key. A key that is down when a bound moves past it falls silent. The
+    root may be left outside the range, where it is silent like the rest and
+    still what the others are tuned from. A newly opened note plays on every
+    key, C-1 to G9, unless its file names a range.
+  - A newly opened note has the root its file names, if the file has a
+    `smpl` chunk. Otherwise the pitch of the recording is measured and the
+    nearest key is taken, so that the keys play the notes they are labelled
+    with: G3 for the reed, which is at 196 Hz. A recording with no steady
+    pitch gets C4.
+  - The computer keyboard reaches **from an octave below the root to two
+    octaves above it**, laid out as the keys of a keyboard are: the white
+    keys along the row from Z and then the row from Q, and each black key on
+    the row above, between the two it lies between. With the root on a C that
+    is Z S X D C V G B H N J M for the octave below it, the comma for the
+    root, then L . ; / Q 2 W 3 E 4 R, T for the octave above, and 6 Y 7 U I
+    9 O 0 P - [ up to ] two octaves above. From any other root the pattern
+    of black and white moves along, and a root on a white key is still on
+    the comma, with Z an octave below it and T and ] one and two octaves
+    above; a root on a black key is on K, with A, 5 and = for its octaves.
+    Each key on screen shows the computer key that plays it. **Page Up** and
+    **Page Down** move them all an octave. Under the boxes is what they
+    reach of the keys that play. Holding a key down does not
+    strike the note again when the key repeats.
+  - The letters and signs that have a use in the editor have it with
+    **Ctrl**: Ctrl+L turns Loop on or off, Ctrl+Z zooms to the loop, Ctrl+F
+    shows the whole note, and Ctrl with + and with - zoom in and out. Space,
+    the arrows, Tab, Home and Esc are as they were. Shift does not change
+    what the keys play, so they can be played while it is held to place a
+    marker freely.
+  - A key that is down is the key of its note until it comes up, whatever is
+    pressed beside it. Hold a key and take the loop end back past the
+    playhead, by dragging, with Shift or without, or with the arrow keys and
+    Ctrl or Shift: the note goes on round the shortened loop.
+  - What a key plays is what the root key plays, the attack and then the loop
+    coming round with its fade, sped up or slowed down as a whole. Nothing
+    about the loop is worked out afresh for a key, so a loop that comes round
+    cleanly on the root comes round the same way on every key, in less time
+    the higher the key: the fade lasts two thirds as long a fifth up, and
+    half as long an octave up. Above the root, what the recording holds too
+    high to be played at the output rate is left out rather than let fold
+    back down as tones that were never in the note.
+  - The root key plays the recording sample for sample.
+  - Several keys can be down at once, each its own note, up to sixteen. When
+    together they would pass full scale, all of the output is turned down by
+    just what keeps it within it, and comes back up once they no longer
+    would.
+  - The playhead and the Playing figure go with the key pressed last that is
+    still down. Everything that can be done to the loop under Play can be
+    done under a held key: drag or nudge the markers, slide the loop, change
+    the fade, turn Loop off to let the note play out through its release.
+    With a key held on the computer keyboard the arrow keys still nudge.
+- **Save As…** (Ctrl+S) writes a WAV with the loop points and the root note
+  stored in a standard `smpl` chunk, which samplers read. The low and high
+  keys go in a standard `inst` chunk, with the root note beside them: one is
+  added once the range is less than every key, and a file that has one
+  keeps its tuning, gain and velocities. The audio is copied unchanged. Loop
+  points, a root note and a key range already in a file are shown when it is
+  opened.
 
 ## Tests
 
@@ -219,14 +300,20 @@ runs the core tests (WAV loading and saving, zero-crossing search, the match
 figure, the playback engine, the reed held through its loop point with a
 short fade, the glide of a loop that is out of step, a held note whose loop
 is nudged about a thousand times, the pitch figure against the pitch of
-what is played, a held note whose whole loop is nudged along it, and a
+what is played, a held note whose whole loop is nudged along it, a
 loop shortened under a held note against the same loop played from the
-start) and then drives the real editor in a
+start, and the keyboard: note names, the pitch found for the reed, the root
+key against the recording, other keys against the root key's output read at
+their speed, attack and loop, and what is left out above half the output
+rate) and then drives the real editor in a
 private headless X display (needs Xvfb, xdotool and Python 3): it plays the
 fixture, drags the markers and the whole loop, changes the fade and nudges the
-loop with the arrow keys during playback, and checks the editor state, the
-audio sent to the output and, where a screenshot can be taken (scrot), the
-shading.
+loop with the arrow keys during playback, plays the keyboard with the
+computer keys and the mouse, sets the root note and the low and high keys,
+and checks the editor
+state, the audio sent to the output (the root key against the recording, a
+fifth above it for its pitch and against the root key's output at that
+speed) and, where a screenshot can be taken (scrot), the shading.
 No sound is played during tests.
 
 ## Layout
@@ -235,6 +322,8 @@ No sound is played during tests.
   the match between a loop's end and its start
 - `src/engine.c` — sample playback with a loop that can move while it plays,
   and the fade across the loop point, with its glide
+- `src/keys.c` — note names, and the notes sounding from the keyboard: the
+  engine's output played at the pitch of a key, several at once
 - `src/main.c` — the GTK window, drawing and input, SDL audio output
 - `tests/` — core tests and the headless GUI test
 

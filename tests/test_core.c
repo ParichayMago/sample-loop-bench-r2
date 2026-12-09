@@ -1,4 +1,5 @@
-/* Tests for WAV loading and saving, loop-point helpers and the playback engine.
+/* Tests for WAV loading and saving, loop-point helpers, the playback engine and
+ * the keyboard.
  * Usage: test_core path/to/reed.wav */
 
 #include <math.h>
@@ -8,6 +9,7 @@
 #include <unistd.h>
 
 #include "engine.h"
+#include "keys.h"
 #include "sample.h"
 
 static int failures;
@@ -170,17 +172,35 @@ static int count_chunks(const char *path, const char *id, long *data_off, long *
     return n;
 }
 
+/* The body of the first chunk of that name in a loaded file, or NULL. */
+static const uint8_t *find_chunk(const Sample *s, const char *id)
+{
+    for (size_t off = 12; off + 8 <= s->raw_len;) {
+        uint32_t size;
+        memcpy(&size, s->raw + off + 4, 4);
+        if (!memcmp(s->raw + off, id, 4))
+            return s->raw + off + 8;
+        off += 8 + (size_t)size + (size & 1);
+    }
+    return NULL;
+}
+
 static void test_save(const Sample *s, const char *fixture)
 {
     char *out = tmp_path("saved.wav"), *err = NULL;
     int64_t ls = 12345, le = 23456;
-    CHECK(sample_save(s, out, ls, le, &err), "saves a copy with loop points");
+    CHECK(!s->has_root, "a file without a smpl chunk names no root note");
+    CHECK(!s->has_keys && s->key_low == 0 && s->key_high == 127,
+          "a file without an inst chunk is played on every key");
+    CHECK(sample_save(s, out, ls, le, 55, 0, 127, &err), "saves a copy with loop points");
     free(err);
 
     Sample *t = sample_load(out, &err);
     CHECK(t && t->has_loop && t->loop_start == ls && t->loop_end == le,
           "saved loop points are read back (%lld..%lld)",
           t ? (long long)t->loop_start : -1, t ? (long long)t->loop_end : -1);
+    CHECK(t && t->has_root && t->root_note == 55, "the saved root note is read back (%d)",
+          t ? t->root_note : -1);
     CHECK(t && t->frames == s->frames &&
           !memcmp(t->ch[0], s->ch[0], sizeof(float) * (size_t)s->frames),
           "saved audio is identical to the source");
@@ -189,23 +209,72 @@ static void test_save(const Sample *s, const char *fixture)
     count_chunks(fixture, "data", &off_a, &len_a);
     int smpl = count_chunks(out, "smpl", &off_b, &len_b);
     CHECK(smpl == 1 && len_a == len_b, "saved file is a well-formed WAV with one smpl chunk");
+    CHECK(t && !t->has_keys && count_chunks(out, "inst", NULL, NULL) == 0,
+          "a note played on every key is saved without a key range");
 
-    /* Saving a file that already has a loop replaces the loop, keeps the root note. */
+    /* Saving a file that already has a loop replaces the loop and the root
+     * note, and keeps the fine tuning the file had. */
     if (t) {
-        t->raw[12 + 8 + 16 + 8 + len_b + (len_b & 1) + 8 + 12] = 67; /* MIDI unity note */
+        t->raw[12 + 8 + 16 + 8 + len_b + (len_b & 1) + 8 + 19] = 0x40; /* MIDI pitch fraction */
         char *out2 = tmp_path("saved2.wav");
-        CHECK(sample_save(t, out2, 100, 200, &err), "saves over an existing loop");
+        CHECK(sample_save(t, out2, 100, 200, 67, 0, 127, &err), "saves over an existing loop");
         Sample *u = sample_load(out2, &err);
         CHECK(u && u->has_loop && u->loop_start == 100 && u->loop_end == 200 &&
               count_chunks(out2, "smpl", NULL, NULL) == 1,
               "the old loop is replaced, not duplicated");
         long o = 0, l = 0;
         count_chunks(out2, "data", &o, &l);
-        CHECK(u && u->raw[o + l + (l & 1) + 8 + 12] == 67, "the file's root note is kept");
+        CHECK(u && u->has_root && u->root_note == 67 && u->raw[o + l + (l & 1) + 8 + 12] == 67,
+              "the root note is saved where samplers read it");
+        CHECK(u && u->raw[o + l + (l & 1) + 8 + 19] == 0x40, "the file's fine tuning is kept");
+        sample_free(u);
+
+        /* The low and high keys go in an inst chunk, with the root note. */
+        char *out3 = tmp_path("saved3.wav");
+        CHECK(sample_save(t, out3, 100, 200, 67, 50, 74, &err), "saves a key range");
+        u = sample_load(out3, &err);
+        long io = 0, il = 0;
+        CHECK(u && u->has_keys && u->key_low == 50 && u->key_high == 74,
+              "the saved low and high keys are read back (%d to %d)", u ? u->key_low : -1,
+              u ? u->key_high : -1);
+        CHECK(u && count_chunks(out3, "inst", NULL, NULL) == 1 &&
+              count_chunks(out3, "smpl", NULL, NULL) == 1 &&
+              count_chunks(out3, "data", &io, &il) == 1 && il == len_a &&
+              u->has_loop && u->loop_start == 100 && u->root_note == 67 &&
+              u->frames == s->frames &&
+              !memcmp(u->ch[0], s->ch[0], sizeof(float) * (size_t)s->frames),
+              "with one inst chunk beside the loop, and the audio as it was");
+        const uint8_t *inst = u ? find_chunk(u, "inst") : NULL;
+        CHECK(inst && inst[0] == 67 && inst[1] == 0 && inst[2] == 0 && inst[3] == 50 &&
+              inst[4] == 74 && inst[5] == 1 && inst[6] == 127,
+              "the inst chunk holds the root, the low and high keys and every velocity");
+
+        /* Saving again keeps the file's inst chunk, with what else it
+         * holds, and sets the keys in it; all the keys as well. */
+        if (u && inst) {
+            size_t at = (size_t)(inst - u->raw);
+            u->raw[at + 1] = 0x11; /* fine tuning */
+            u->raw[at + 2] = 0x05; /* gain */
+            u->raw[at + 5] = 20;   /* low velocity */
+            u->raw[at + 6] = 100;  /* high velocity */
+            char *out4 = tmp_path("saved4.wav");
+            CHECK(sample_save(u, out4, 100, 200, 60, 0, 127, &err), "saves over a key range");
+            Sample *v = sample_load(out4, &err);
+            const uint8_t *again = v ? find_chunk(v, "inst") : NULL;
+            CHECK(v && v->has_keys && v->key_low == 0 && v->key_high == 127 &&
+                  count_chunks(out4, "inst", NULL, NULL) == 1 && v->raw_len == u->raw_len,
+                  "the old key range is replaced, not duplicated");
+            CHECK(again && again[0] == 60 && again[1] == 0x11 && again[2] == 0x05 &&
+                  again[5] == 20 && again[6] == 100,
+                  "the file's inst chunk keeps its tuning, gain and velocities");
+            CHECK(v && v->has_loop && v->loop_start == 100 && v->loop_end == 200 &&
+                  v->root_note == 60, "and the loop and root are saved with it");
+            sample_free(v);
+        }
         sample_free(u);
 
         /* Saving onto the file being edited must work too. */
-        CHECK(sample_save(t, out, 300, 400, &err), "saves over its own source file");
+        CHECK(sample_save(t, out, 300, 400, 60, 0, 127, &err), "saves over its own source file");
         u = sample_load(out, &err);
         CHECK(u && u->loop_start == 300 && u->loop_end == 400 && u->frames == s->frames,
               "the overwritten file is intact");
@@ -214,7 +283,7 @@ static void test_save(const Sample *s, const char *fixture)
     sample_free(t);
 
     err = NULL;
-    CHECK(!sample_save(s, "/nonexistent-dir/x.wav", ls, le, &err) && err,
+    CHECK(!sample_save(s, "/nonexistent-dir/x.wav", ls, le, 60, 0, 127, &err) && err,
           "reports a save that cannot be written: %s", err ? err : "");
     free(err);
 }
@@ -1999,6 +2068,408 @@ static void test_match(const Sample *s)
           100 * dflt, 100 * half);
 }
 
+/* ---------- the keyboard ---------- */
+
+/* What the engine plays of the note from its start with that loop and fade,
+ * which is what the root key plays. */
+static void root_stream(const Sample *s, int64_t ls, int64_t le, int64_t fade, float *out, int n)
+{
+    Engine e;
+    play_loop(&e, s, ls, le, fade);
+    engine_render(&e, out, n);
+}
+
+/* That stream at a place between its frames, worked out the long way: every
+ * frame within 96 of the place, weighed by the sinc that passes all that a
+ * recording holds. Frames from before the note began are silence. */
+static double stream_at(const float *x, int n, double pos)
+{
+    enum { REACH = 96 };
+    int64_t i0 = (int64_t)floor(pos);
+    double acc = 0, sum = 0;
+    for (int64_t k = i0 - REACH + 1; k <= i0 + REACH; k++) {
+        double t = pos - (double)k, u = t / REACH;
+        double w = (fabs(t) < 1e-9 ? 1 : sin(M_PI * t) / (M_PI * t)) * (0.5 + 0.5 * cos(M_PI * u));
+        sum += w;
+        if (k >= 0 && k < n)
+            acc += w * x[k];
+    }
+    return acc / sum;
+}
+
+static void press(Keys *k, const Sample *s, int64_t ls, int64_t le, int64_t fade, int note,
+                  int root)
+{
+    Engine like;
+    play_loop(&like, s, ls, le, fade);
+    keys_note_on(k, &like, note, note_ratio(note, root));
+}
+
+static void test_note_names(void)
+{
+    char buf[8];
+    int n = -1;
+    note_name(60, buf, sizeof buf);
+    CHECK(!strcmp(buf, "C4"), "note 60 is named C4 (%s)", buf);
+    note_name(55, buf, sizeof buf);
+    CHECK(!strcmp(buf, "G3"), "note 55 is named G3 (%s)", buf);
+    note_name(61, buf, sizeof buf);
+    CHECK(!strcmp(buf, "C#4"), "note 61 is named C#4 (%s)", buf);
+    note_name(0, buf, sizeof buf);
+    CHECK(!strcmp(buf, "C-1"), "note 0 is named C-1 (%s)", buf);
+    note_name(127, buf, sizeof buf);
+    CHECK(!strcmp(buf, "G9"), "note 127 is named G9 (%s)", buf);
+
+    int all = 1;
+    for (int i = NOTE_MIN; i <= NOTE_MAX; i++) {
+        note_name(i, buf, sizeof buf);
+        all = all && note_parse(buf, 60, &n) && n == i;
+    }
+    CHECK(all, "every note is read back from its name");
+    CHECK(note_parse("g3", 60, &n) && n == 55, "g3 is read as G3");
+    CHECK(note_parse(" F#2 ", 60, &n) && n == 42, "F#2 is read with spaces round it");
+    CHECK(note_parse("Bb4", 60, &n) && n == 70, "Bb4 is read as A#4 (%d)", n);
+    CHECK(note_parse("bb", 60, &n) && n == 58, "a note without an octave is the nearest of that name: "
+          "bb by C4 is A#3 (%d)", n);
+    CHECK(note_parse("d", 55, &n) && n == 50, "d by G3 is D3 (%d)", n);
+    CHECK(note_parse("a", 55, &n) && n == 57, "a by G3 is A3 (%d)", n);
+    CHECK(note_parse("c-1", 60, &n) && n == 0, "c-1 is the lowest note");
+    CHECK(note_parse("72", 60, &n) && n == 72, "a plain number is the number of the note");
+    CHECK(!note_parse("", 60, &n) && !note_parse("h3", 60, &n) && !note_parse("c4x", 60, &n) &&
+          !note_parse("a9", 60, &n) && !note_parse("128", 60, &n) && !note_parse("c 12", 60, &n),
+          "what is not a note on the keyboard is refused");
+
+    CHECK(note_nearest(440) == 69 && note_nearest(196) == 55 && note_nearest(261.6) == 60 &&
+          note_nearest(450) == 69 && note_nearest(0) == -1 && note_nearest(1e6) == -1,
+          "the note nearest to a pitch is found");
+    CHECK(note_ratio(55, 55) == 1, "the root key plays the note at exactly its own speed");
+    CHECK(fabs(note_ratio(67, 55) - 2) < 1e-12 && fabs(note_ratio(43, 55) - 0.5) < 1e-12,
+          "an octave up is twice as fast and an octave down half");
+    CHECK(fabs(1200 * log2(note_ratio(62, 55) / 1.5)) < 2.0 &&
+          fabs(note_ratio(62, 55) - pow(2, 7 / 12.0)) < 1e-12,
+          "a fifth up is seven twelfths of an octave, %.2f cents from three to two",
+          1200 * log2(note_ratio(62, 55) / 1.5));
+    CHECK(note_is_black(61) && note_is_black(70) && !note_is_black(60) && !note_is_black(64) &&
+          !note_is_black(65), "the black keys are told from the white");
+
+    /* The computer keys: three octaves from an octave below the root, laid
+     * out as the keys are. */
+    char keys[NOTE_MAX + 1], got[40];
+    note_typing(60 - 12, keys);
+    memcpy(got, keys + 48, 37);
+    got[37] = 0;
+    CHECK(!strcmp(got, "zsxdcvgbhnjm,l.;/q2w3e4rt6y7ui9o0p-[]"),
+          "with the root on C4 the computer keys play C3 to C6 as a keyboard lies: %s", got);
+    CHECK(!keys[47] && !keys[85], "and nothing outside those three octaves");
+    note_typing(55 - 12, keys);
+    memcpy(got, keys + 43, 37);
+    got[37] = 0;
+    CHECK(!strcmp(got, "zsxdcvgbhnmk,l.;/q2w3er5t6y7ui9o0p[=]") && keys[55] == ',' &&
+          keys[62] == 'w', "with the root on G3 they play G2 to G5, the root on the comma and "
+          "the fifth above it on W: %s", got);
+    int fits = 1;
+    for (int root = NOTE_MIN; root <= NOTE_MAX; root++) {
+        char seen[128] = {0};
+        note_typing(root - 12, keys);
+        for (int n = NOTE_MIN; n <= NOTE_MAX; n++) {
+            int in = n >= root - 12 && n <= root + 24, c = (unsigned char)keys[n];
+            /* Every note in reach has a key of its own, on a row for its colour. */
+            fits = fits && (in ? c && !seen[c]++ : !c) &&
+                   (!c || !strchr(note_is_black(n) ? "zxcvbnm,./qwertyuiop[]"
+                                                   : "asdfghjkl;'1234567890-=", c));
+        }
+        int black = note_is_black(root);
+        fits = fits && keys[root] == (black ? 'k' : ',') &&
+               (root < 12 || keys[root - 12] == (black ? 'a' : 'z')) &&
+               (root + 12 > NOTE_MAX || keys[root + 12] == (black ? '5' : 't')) &&
+               (root + 24 > NOTE_MAX || keys[root + 24] == (black ? '=' : ']'));
+    }
+    CHECK(fits, "from any root the computer keys reach an octave below it and two above, each "
+          "note on a key of its own, the root on the comma or, when it is a black key, on K");
+}
+
+/* The keys play the looped note as an instrument: the root key as recorded,
+ * and every other key the same thing faster or slower. */
+static void test_keys(const Sample *s)
+{
+    enum { N = 60000, ROOT = 55 };
+    static float out[N], ref[2 * N], mix[N];
+    static Keys k;
+    const float *src = s->ch[0];
+    const int rate = s->rate, fade = rate / 50;
+
+    double hz = sample_pitch(s);
+    CHECK(fabs(hz - 196.0) < 0.2 && note_nearest(hz) == ROOT,
+          "the pitch of the reed is found: %.2f Hz, nearest G3", hz);
+    {
+        static float noise[8000], tone[8000];
+        Sample z = {0};
+        z.rate = 8000;
+        z.channels = 1;
+        z.frames = 8000;
+        for (int i = 0; i < 8000; i++) {
+            noise[i] = (float)rand() / RAND_MAX - 0.5f;
+            tone[i] = (float)(0.5 * sin(2 * M_PI * 440.0 * i / 8000) +
+                              0.3 * sin(2 * M_PI * 880.0 * i / 8000 + 1) +
+                              0.4 * sin(2 * M_PI * 1320.0 * i / 8000 + 2));
+        }
+        z.ch[0] = z.mix = noise;
+        CHECK(sample_pitch(&z) == 0, "noise has no pitch to find");
+        z.ch[0] = z.mix = tone;
+        hz = sample_pitch(&z);
+        CHECK(fabs(hz - 440) < 0.5, "a tone with strong overtones has the pitch of its "
+              "fundamental: %.2f Hz", hz);
+    }
+
+    /* A loop of about twenty cycles, in step, so that it comes round often. */
+    int64_t ls = sample_zero_near(s, 12000, 200, 0, s->frames);
+    int64_t le = sample_zero_near(s, ls + 2250, 200, 0, s->frames);
+
+    /* The root key: the note as the engine plays it, sample for sample. */
+    keys_init(&k, rate);
+    root_stream(s, ls, le, fade, ref, N);
+    memset(out, 0, sizeof out);
+    press(&k, s, ls, le, fade, ROOT, ROOT);
+    keys_mix(&k, out, N);
+    CHECK(!memcmp(out, ref, sizeof out) && !memcmp(out, src, sizeof(float) * (size_t)(le - fade)),
+          "the root key plays the note as recorded, attack and loop, sample for sample");
+    CHECK(keys_sounding(&k) == 1 && keys_newest(&k) && keys_newest(&k)->note == ROOT &&
+          keys_newest(&k)->eng.pos >= ls && keys_newest(&k)->eng.pos < le,
+          "the note holds in its loop for as long as the key is down");
+
+    /* Let go, it dies away without a click and is gone. */
+    float step = max_step(out, N - 4000, N);
+    memset(out, 0, sizeof out);
+    keys_note_off(&k, ROOT);
+    CHECK(!keys_newest(&k) && keys_sounding(&k) == 1, "a key let go is no longer held");
+    keys_mix(&k, out, 4000);
+    int tail = 0;
+    for (int i = 0; i < 4000; i++)
+        if (out[i] != 0)
+            tail = i + 1;
+    double early = 0, late = 0;
+    for (int i = 0; i < 300; i++) {
+        early += (double)out[i] * out[i];
+        late += (double)out[k.release - 300 + i] * out[k.release - 300 + i];
+    }
+    CHECK(tail > k.release / 2 && tail <= k.release && keys_sounding(&k) == 0,
+          "a note let go dies away in %d ms and is gone", tail * 1000 / rate);
+    CHECK(late < 0.001 * early && max_step(out, 0, 4000) <= step * 1.01f,
+          "it dies away smoothly: no step larger than the note's own (%.4f, %.4f)",
+          max_step(out, 0, 4000), step);
+
+    /* Every other key plays what the root key plays, faster or slower: the
+     * attack from its first sample, then the loop coming round with its
+     * fade, all at the speed of the key. Checked against the root key's
+     * output read the long way at that speed, over the attack and many
+     * times round the loop; first a loop in step, then one out of step,
+     * which glides. */
+    static const int keys[] = {62, 43, 74, 56, 54};
+    for (int glide = 0; glide <= 1; glide++) {
+        int64_t end = le + (glide ? 31 : 0);
+        Engine probe;
+        play_loop(&probe, s, ls, end, fade);
+        int64_t lag = engine_fade_lag(&probe, end, ls, fade);
+        if (glide)
+            CHECK(lag != 0, "the loop that is out of step glides by %lld samples", (long long)lag);
+        else
+            CHECK(lag == 0, "the loop in step does not glide");
+        root_stream(s, ls, end, fade, ref, 2 * N);
+        for (size_t q = 0; q < sizeof keys / sizeof *keys; q++) {
+            int key = keys[q];
+            double ratio = note_ratio(key, ROOT);
+            int n = (int)fmin(N, (2 * N - 200) / ratio);
+            memset(out, 0, sizeof out);
+            keys_init(&k, rate);
+            press(&k, s, ls, end, fade, key, ROOT);
+            keys_mix(&k, out, n);
+            double worst = 0, peak = 0;
+            for (int i = 0; i < n; i++) {
+                worst = fmax(worst, fabs(out[i] - stream_at(ref, 2 * N, i * ratio)));
+                peak = fmax(peak, fabs(out[i]));
+            }
+            int rounds = (int)((n * ratio - ls) / (double)(end - ls));
+            char name[8];
+            note_name(key, name, sizeof name);
+            CHECK(worst < 0.002 * peak && rounds >= (ratio > 1 ? 20 : 5),
+                  "%s is the root key's note %+d semitones%s: attack and %d times round the "
+                  "loop, within %.4f%% of its peak", name, key - ROOT,
+                  glide ? ", gliding" : "", rounds, 100 * worst / peak);
+        }
+    }
+
+    /* A fifth above the root sounds a fifth above it, and holds its level
+     * and its smoothness as the loop comes round up there. */
+    root_stream(s, ls, le, fade, ref, N);
+    memset(out, 0, sizeof out);
+    keys_init(&k, rate);
+    press(&k, s, ls, le, fade, ROOT + 7, ROOT);
+    keys_mix(&k, out, N);
+    double held = pitch_hz(ref, 20000, N, rate), fifth = pitch_hz(out, 20000, N, rate);
+    double cents = 1200 * log2(fifth / held);
+    CHECK(fabs(cents - 700) < 0.5, "a fifth above the root is heard %.2f cents above it: "
+          "%.2f Hz against %.2f Hz", cents, fifth, held);
+    /* The reed swells and sinks a little within this loop, on any key. */
+    int period = (int)lround(rate / fifth), cycle = (int)lround(rate / held);
+    double lo, hi, root_lo, root_hi;
+    level_range(out, 20000, N - 2 * period, period, &lo, &hi);
+    level_range(ref, 20000, N - 2 * cycle, cycle, &root_lo, &root_hi);
+    CHECK(hi - lo < root_hi - root_lo + 0.1,
+          "its level holds as the loop comes round as it does on the root key: within %.2f dB "
+          "over %d rounds, the root key's within %.2f dB", hi - lo,
+          (int)((N - 20000) * note_ratio(ROOT + 7, ROOT) / (double)(le - ls)), root_hi - root_lo);
+    CHECK(max_step(out, 20000, N) < 1.6f * max_step(ref, 20000, N),
+          "nothing clicks: its largest step is %.4f, the root key's %.4f, at one and a half "
+          "times the speed", max_step(out, 20000, N), max_step(ref, 20000, N));
+
+    /* The loop can be moved under held keys, as under Play. */
+    int64_t ls2 = sample_zero_near(s, 20000, 200, 0, s->frames);
+    int64_t le2 = sample_zero_near(s, ls2 + 2250, 200, 0, s->frames);
+    keys_set_loop(&k, ls2, le2);
+    keys_set_fade(&k, 0);
+    memset(out, 0, sizeof out);
+    keys_mix(&k, out, N);
+    const Voice *v = keys_newest(&k);
+    CHECK(v && v->eng.loop_start == ls2 && v->eng.loop_end == le2 && v->eng.pos >= ls2 &&
+          v->eng.pos < le2 && v->eng.xfade == 0, "a loop moved under a held key is the loop it plays");
+    keys_set_loop_on(&k, false);
+    memset(out, 0, sizeof out);
+    keys_mix(&k, out, N);
+    CHECK(keys_sounding(&k) == 0 && fabsf(out[N - 1]) == 0,
+          "with looping off a held key plays out through the release and ends");
+
+    /* Several keys at once: each its own note, and together kept within
+     * full scale. The same note twice is two notes. */
+    static const int chord[] = {55, 59, 62, 67, 55, 43};
+    keys_init(&k, rate);
+    memset(mix, 0, sizeof mix);
+    for (size_t q = 0; q < sizeof chord / sizeof *chord; q++)
+        press(&k, s, ls, le, fade, chord[q], ROOT);
+    CHECK(keys_sounding(&k) == 6 && keys_newest(&k)->note == 43, "six keys down are six notes");
+    keys_mix(&k, mix, N);
+    float top = 0, raw = 0;
+    for (size_t q = 0; q < sizeof chord / sizeof *chord; q++) {
+        static Keys one;
+        keys_init(&one, rate);
+        memset(out, 0, sizeof out);
+        press(&one, s, ls, le, fade, chord[q], ROOT);
+        keys_mix(&one, out, N);
+        for (int i = 0; i < N; i++)
+            ref[i] = (q ? ref[i] : 0) + out[i];
+    }
+    for (int i = 0; i < N; i++) {
+        top = fmaxf(top, fabsf(mix[i]));
+        raw = fmaxf(raw, fabsf(ref[i]));
+    }
+    CHECK(raw > 1.2f && top <= 1.0f, "a chord that adds up to %.2f of full scale is turned down "
+          "to stay within it (%.3f)", raw, top);
+    /* Turned down as a whole, not clipped: at any moment late in the chord
+     * it is the sum of its notes at one level. */
+    double err = 0, least = 1, most = 0;
+    for (int w = N - 8000; w + 400 <= N; w += 400) {
+        double ab = 0, bb = 0;
+        for (int i = w; i < w + 400; i++) {
+            ab += (double)mix[i] * ref[i];
+            bb += (double)ref[i] * ref[i];
+        }
+        for (int i = w; i < w + 400; i++)
+            err = fmax(err, fabs(mix[i] - ab / bb * ref[i]));
+        least = fmin(least, ab / bb);
+        most = fmax(most, ab / bb);
+    }
+    CHECK(err < 0.03 && most < 1 && least > 1 / raw - 0.02,
+          "it is the sum of its notes at %.2f to %.2f of their level, within %.3f", least, most,
+          err);
+    keys_note_off(&k, 55);
+    CHECK(keys_sounding(&k) == 6 && keys_newest(&k)->note == 43,
+          "letting go of a key lets its notes die away and leaves the others held");
+    keys_all_off(&k);
+    memset(mix, 0, sizeof mix);
+    keys_mix(&k, mix, N);
+    CHECK(keys_sounding(&k) == 0 && k.limit == 1 && mix[N - 1] == 0,
+          "with every key let go the keyboard falls silent and the level comes back");
+
+    /* More keys than there are voices: the newest sound, the oldest give way. */
+    keys_init(&k, rate);
+    for (int i = 0; i < KEYS_VOICES + 3; i++)
+        press(&k, s, ls, le, fade, 40 + i, ROOT);
+    int oldest = 1000;
+    for (int i = 0; i < KEYS_VOICES; i++)
+        if (k.v[i].on && k.v[i].note < oldest)
+            oldest = k.v[i].note;
+    CHECK(keys_sounding(&k) == KEYS_VOICES && keys_newest(&k)->note == 40 + KEYS_VOICES + 2 &&
+          oldest == 43, "past %d notes at once the oldest give way to the newest", KEYS_VOICES);
+}
+
+/* Played above the root, what the note holds too high to be played at the
+ * output rate is left out, and does not fold down into tones that were never
+ * in the note; what it holds below that is played at its level. */
+static void test_keys_range(void)
+{
+    enum { RATE = 22050, FRAMES = 60000, N = 20000 }; /* a whole number of cycles of each tone */
+    static float tone[FRAMES], out[N];
+    static Keys k;
+    static const struct { double f; int up; int kept; } cases[] = {
+        {0.10, 12, 1}, {0.30, 12, 0}, {0.20, 7, 1}, {0.40, 7, 0}, {0.03, 36, 1}, {0.10, 36, 0},
+        {0.40, -12, 1}, {0.35, -1, 1}, {0.05, 1, 1},
+    };
+    for (size_t q = 0; q < sizeof cases / sizeof *cases; q++) {
+        double f = cases[q].f, ratio = note_ratio(60 + cases[q].up, 60);
+        for (int i = 0; i < FRAMES; i++)
+            tone[i] = (float)(0.5 * sin(2 * M_PI * f * i));
+        Engine like;
+        engine_init(&like, tone, NULL, 1, FRAMES, RATE);
+        engine_set_loop(&like, 0, FRAMES);
+        keys_init(&k, RATE);
+        memset(out, 0, sizeof out);
+        keys_note_on(&k, &like, 60 + cases[q].up, ratio);
+        keys_mix(&k, out, N);
+        /* Its level once under way, and how much of that is the tone at the
+         * pitch of the key. */
+        double sq = 0, re = 0, im = 0;
+        int from = N / 4, n = N - from;
+        for (int i = from; i < N; i++) {
+            sq += (double)out[i] * out[i];
+            re += out[i] * cos(2 * M_PI * f * ratio * i);
+            im += out[i] * sin(2 * M_PI * f * ratio * i);
+        }
+        double rms = sqrt(sq / n), amp = 2 * sqrt(re * re + im * im) / n;
+        if (cases[q].kept)
+            CHECK(fabs(amp / 0.5 - 1) < 0.01 && fabs(rms / (0.5 * M_SQRT1_2) - 1) < 0.01,
+                  "a tone at %.2f of the rate played %+d semitones keeps its level: %.4f of it",
+                  f, cases[q].up, amp / 0.5);
+        else
+            CHECK(rms < 0.001 * 0.5, "a tone at %.2f of the rate played %+d semitones would lie "
+                  "above half the rate and is left out: %.1f dB", f, cases[q].up,
+                  20 * log10(rms / (0.5 * M_SQRT1_2) + 1e-12));
+    }
+
+    /* A note in two channels keeps them apart on every key. */
+    static float right[FRAMES], both[2 * N];
+    for (int i = 0; i < FRAMES; i++) {
+        tone[i] = (float)(0.5 * sin(2 * M_PI * 0.01 * i));
+        right[i] = (float)(0.25 * sin(2 * M_PI * 0.02 * i));
+    }
+    for (int up = 0; up <= 7; up += 7) {
+        double ratio = note_ratio(60 + up, 60), worst = 0;
+        Engine like;
+        engine_init(&like, tone, right, 2, FRAMES, RATE);
+        engine_set_loop(&like, 0, FRAMES);
+        keys_init(&k, RATE);
+        memset(both, 0, sizeof both);
+        keys_note_on(&k, &like, 60 + up, ratio);
+        keys_mix(&k, both, N);
+        /* From once the tones are under way: they set in with a corner,
+         * which is not a tone. */
+        for (int i = up ? 200 : 0; i < N; i++) {
+            worst = fmax(worst, fabs(both[2 * i] - 0.5 * sin(2 * M_PI * 0.01 * ratio * i)));
+            worst = fmax(worst, fabs(both[2 * i + 1] - 0.25 * sin(2 * M_PI * 0.02 * ratio * i)));
+        }
+        CHECK(worst < (up ? 1e-4 : 1e-7), "a note in two channels played %+d semitones is each "
+              "channel at that speed, within %.6f", up, worst);
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -2030,8 +2501,11 @@ int main(int argc, char **argv)
         test_pitch(s);
         test_slid_note(s);
         test_shortened_note(s);
+        test_keys(s);
         test_save(s, argv[1]);
     }
+    test_note_names();
+    test_keys_range();
     test_formats();
     test_bad_files();
     sample_free(s);

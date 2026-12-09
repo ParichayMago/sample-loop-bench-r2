@@ -3,7 +3,9 @@
 drags both loop markers and changes the loop fade while it plays, and checks
 that the loop follows. Slides the whole loop along the note and checks the
 match figure shown beside it. Holds the note and nudges its loop with the
-arrow keys, and checks what was heard meanwhile."""
+arrow keys, and checks what was heard meanwhile. Plays the note from the
+keyboard along the bottom, with the computer keyboard and the mouse, and
+checks the pitch of what was heard and how its loop came round."""
 
 import json
 import math
@@ -20,7 +22,7 @@ import wave
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "build", "loopbench")
 FIXTURE = os.path.join(ROOT, "fixtures", "reed.wav")
-TIME_LIMIT = 180
+TIME_LIMIT = 240
 
 
 class Editor:
@@ -155,6 +157,32 @@ class Editor:
         return self.wait(lambda s: abs(s["fade_ms"] - ms) < 1e-6 and not s["fade_typing"],
                          "the fade to be set to %g ms" % ms)
 
+    def set_root(self, name):
+        """Types a note into the root note box, as a user would."""
+        x, y, w, h = self.state()["root_box"]
+        self.xdo("mousemove", x + 16, y + h // 2)
+        self.xdo("click", 1)
+        self.wait(lambda s: s["root_typing"], "the root box to take the keyboard")
+        self.xdo("key", "ctrl+a")
+        self.xdo("type", name)
+        self.xdo("key", "Return")
+        return self.wait(lambda s: s["root_name"].lower() == name.lower() and not s["root_typing"],
+                         "the root note to be set to %s" % name)
+
+    def set_key(self, which, name, becomes=None):
+        """Types a note into the low or high key box, as a user would."""
+        x, y, w, h = self.state()[which + "_box"]
+        self.xdo("mousemove", x + 16, y + h // 2)
+        self.xdo("click", 1)
+        self.wait(lambda s: s[which + "_typing"], "the %s key box to take the keyboard" % which)
+        self.xdo("key", "ctrl+a")
+        self.xdo("type", name)
+        self.xdo("key", "Return")
+        want = (becomes or name).lower()
+        return self.wait(lambda s: s[which + "_name"].lower() == want
+                         and not s[which + "_typing"],
+                         "the %s key to be set to %s" % (which, want))
+
     def place_marker(self, which, frame):
         """Puts a marker on an exact frame, off the zero crossings: a rough
         drag, then a fine one with the view zoomed in on the marker."""
@@ -166,7 +194,7 @@ class Editor:
             time.sleep(0.04)
         self.wait(lambda s: s["spp"] < 1.2, "the view to zoom in")
         self.drag_marker(which, frame, shift=True)
-        self.key("f")
+        self.key("ctrl+f")
         return self.wait(lambda s: s["spp"] > 3, "the view to show all again")
 
     def shot(self, path):
@@ -1009,8 +1037,10 @@ def test_shorten_held(data):
         check(last - i < int(rate * 0.005) and len(jumps) >= 4,
               "every sample heard is a sample of the note, in the order the note has them "
               "but for %d times that it goes back" % len(jumps))
+        # How far it gets before the marker reaches it depends on how fast
+        # the marker is dragged; it must stay well short of the old end.
         furthest = max(left for left, to in jumps)
-        check(furthest < 0.9 * rate < old_end,
+        check(furthest < old_end - 0.2 * rate,
               "the note never runs on to where the loop ended (%.2f s): it gets no further "
               "than %.2f s" % (old_end / rate, furthest / rate))
 
@@ -1059,7 +1089,10 @@ def test_shorten_held(data):
               "the note is held, never gets near where the loop ended (%.2f s; it gets to "
               "%.2f s) and is back inside the loop within two fades whenever the end passes it"
               % (old_end / rate, max(st["pos"] for st in seen) / rate))
-        prev, wraps, deadline = s["pos"], 0, time.time() + 2.0
+        # It is left to go round the shortened loop long enough for the last
+        # three rounds heard, which are looked at below, to be of that loop
+        # and not of the loop on its way there.
+        prev, wraps, deadline = s["pos"], 0, time.time() + 3.6 * (new_end - ls) / rate
         while time.time() < deadline:
             st = ed.state()
             if not (st["playing"] and ls <= st["pos"] < new_end and st["wrap_at"] == new_end):
@@ -1553,8 +1586,666 @@ def test_length_readout(data):
               "when Tab chooses something else")
 
 
+def sounds(out, rate, gap=0.1):
+    """The stretches of captured output that are not silence, as (first,
+    last + 1), taking silences shorter than `gap` seconds as part of one."""
+    found, first, last = [], None, None
+    for i, v in enumerate(out):
+        if v == 0:
+            continue
+        if first is not None and i - last > gap * rate:
+            found.append((first, last + 1))
+            first = None
+        if first is None:
+            first = i
+        last = i
+    if first is not None:
+        found.append((first, last + 1))
+    return found
+
+
+def sped_up(v, pos):
+    """A stretch of output at a place between two of its samples, worked out
+    the long way: every sample within 32 of the place, weighed by the sinc
+    that passes all that a recording holds. Before the stretch is silence."""
+    i0, acc, total = math.floor(pos), 0.0, 0.0
+    for k in range(i0 - 31, i0 + 33):
+        t = pos - k
+        w = (1.0 if abs(t) < 1e-9 else math.sin(math.pi * t) / (math.pi * t)) \
+            * (0.5 + 0.5 * math.cos(math.pi * t / 32))
+        total += w
+        if 0 <= k < len(v):
+            acc += w * v[k]
+    return acc / total
+
+
+def tone(v, a, b, hz, rate):
+    """How much of v between two frames is a tone of that pitch."""
+    re = sum(v[i] * math.cos(2 * math.pi * hz * i / rate) for i in range(a, b))
+    im = sum(v[i] * math.sin(2 * math.pi * hz * i / rate) for i in range(a, b))
+    return 2 * math.hypot(re, im) / (b - a)
+
+
+def key_named(st, name):
+    return next(k for k in st["keys"] if k[1] == name)
+
+
+def key_spot(st, name):
+    """A place to press a key with the mouse: clear of the black keys that
+    lie over a white one."""
+    note, _, x, y, w, h, _ = key_named(st, name)
+    return x + w // 2, y + h - 10
+
+
+def test_keyboard(data):
+    """Plays the looped note from the keyboard along the bottom, with the
+    computer keyboard and with the mouse: the root key must sound the note as
+    recorded, a fifth above it a fifth higher with the loop coming round as
+    it does on the root, and the root must be settable."""
+    src = [x / 32768.0 for x in data]
+    with Editor(capture_audio=True) as ed:
+        s = ed.state()
+        capture = s["audio"] == "disk"
+        if not capture:
+            print("skip keyboard audio checks: this SDL build cannot capture audio to a file")
+        rate = s["rate"]
+
+        # The keyboard lies along the bottom, under everything else, and
+        # every key bears its name.
+        kx, ky, kw, kh = s["keyboard"]
+        check(ky >= s["wave"][1] + s["wave"][3] and kw > 0.8 * s["wave"][2]
+              and all(ky <= k[3] and k[3] + k[5] == ky + kh for k in s["keys"] if "#" not in k[1]),
+              "a keyboard lies along the bottom of the bench (%d keys)" % len(s["keys"]))
+        names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
+        check(len(s["keys"]) >= 37
+              and all(k[1] == "%s%d" % (names[k[0] % 12], k[0] // 12 - 1) for k in s["keys"])
+              and [k[0] for k in s["keys"]] == list(range(s["keys"][0][0], s["keys"][-1][0] + 1)),
+              "each key is labelled with its note name, from %s to %s"
+              % (s["keys"][0][1], s["keys"][-1][1]))
+        whites = [k for k in s["keys"] if "#" not in k[1]]
+        blacks = [k for k in s["keys"] if "#" in k[1]]
+        check(all(a[2] + a[4] == b[2] for a, b in zip(whites, whites[1:]))
+              and all(k[5] < whites[0][5] and k[4] < whites[0][4] for k in blacks)
+              and all(key_named(s, k[1][0] + k[1][2:])[2] < k[2] + k[4] // 2
+                      < key_named(s, k[1][0] + k[1][2:])[2] + 2 * whites[0][4] for k in blacks),
+              "the white keys lie side by side with the black keys over the gaps between them")
+
+        # The reed is a G: the root is found to be G3, which is 196 Hz.
+        check(s["root"] == 55 and s["root_name"] == "G3" and not s["modified"],
+              "the root note of a newly opened note is the key nearest to its pitch: %s"
+              % s["root_name"])
+        shown = "".join(k[6] for k in s["keys"] if k[6])
+        check(key_named(s, "G2")[6] == "Z" and key_named(s, "G#2")[6] == "S"
+              and key_named(s, "G3")[6] == "," and key_named(s, "D4")[6] == "W"
+              and key_named(s, "G4")[6] == "T" and key_named(s, "G5")[6] == "]"
+              and key_named(s, "F#2")[6] == "" and key_named(s, "G#5")[6] == ""
+              and shown == "ZSXDCVGBHNMK,L.;/Q2W3ER5T6Y7UI9O0P[=]" and s["type_base"] == 43,
+              "the keys show which computer keys play them, from an octave below the root "
+              "to two octaves above it: %s" % shown)
+        px = ed.pixels()
+        if px:
+            def tint(name):
+                _, _, x, y, w, h, _ = key_named(ed.state(), name)
+                return px(x + 3, y + h - 6)
+            g, a = tint("G3"), tint("A3")
+            check(g[2] > g[0] + 40 and abs(a[2] - a[0]) < 30 and min(a) > 180,
+                  "the root key is marked out from the others (%r against %r)" % (g, a))
+
+        # A short loop, so that a held key comes round it many times.
+        ed.drag_marker("end", int(0.8 * rate))
+        s = ed.drag_marker("start", int(0.6 * rate))
+        ls, le, lag = s["loop_start"], s["loop_end"], s["fade_lag"]
+
+        # The root key on the computer keyboard, held long enough for the
+        # key to repeat: one note, struck once, holding in its loop.
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [55] and st["voices"] == 1 and st["note"] == 55,
+                "the root key to sound")
+        time.sleep(1.9)
+        st = ed.state()
+        check(st["held"] == [55] and st["voices"] == 1 and ls <= st["note_pos"] < le,
+              "holding the comma holds one note in its loop, however long the key repeats")
+        check(st["status"].startswith("Playing G3") and not st["playing"]
+              and st["shown_note"] == 55,
+              "the playhead follows the key that is down: %r" % st["status"])
+        px = ed.pixels()
+        if px:
+            _, _, x, y, w, h, _ = key_named(st, "G3")
+            lit = px(x + 3, y + h - 6)
+            check(lit[0] > 200 and lit[0] > lit[2] + 40, "the key that is down is lit (%r)" % (lit,))
+        ed.xdo("keyup", "comma")
+        st = ed.wait(lambda st: st["held"] == [] and st["voices"] == 0, "the note to die away")
+        check(st["status"].startswith("Stopped") and st["shown_note"] == -1,
+              "letting go of the key lets the note go")
+        time.sleep(0.3)
+
+        # A fifth above, on the computer keyboard.
+        ed.xdo("keydown", "w")
+        ed.wait(lambda st: st["held"] == [62] and st["note"] == 62, "the fifth to sound")
+        time.sleep(1.6)
+        ed.xdo("keyup", "w")
+        ed.wait(lambda st: st["voices"] == 0, "the fifth to die away")
+        time.sleep(0.3)
+
+        # An octave above, with the mouse; then sliding from key to key.
+        x, y = key_spot(s, "G4")
+        ed.xdo("mousemove", x, y)
+        ed.xdo("mousedown", 1)
+        st = ed.wait(lambda st: st["held"] == [67] and st["note"] == 67 and st["shown_note"] == 67,
+                     "the mouse to press G4")
+        check(st["voices"] == 1 and st["status"].startswith("Playing G4"),
+              "pressing a key with the mouse sounds it")
+        time.sleep(1.0)
+        ed.xdo("mouseup", 1)
+        ed.wait(lambda st: st["held"] == [] and st["voices"] == 0, "the mouse to let go")
+        time.sleep(0.3)
+        x, y = key_spot(s, "C#4")
+        ed.xdo("mousemove", x, key_named(s, "C#4")[3] + 20)
+        ed.xdo("mousedown", 1)
+        ed.wait(lambda st: st["held"] == [61], "the mouse to press a black key")
+        ed.xdo("mousemove", x, key_spot(s, "D4")[1])
+        ed.wait(lambda st: st["held"] in ([60], [62]),
+                "the mouse to slide off the black key onto the white key under it")
+        for name in ("D4", "E4"):
+            ed.xdo("mousemove", *key_spot(s, name))
+            ed.wait(lambda st: st["held"] == [key_named(s, name)[0]], "the mouse to slide to " + name)
+        check(True, "sliding over the keys with the button down plays each in turn, black keys "
+                    "where they lie over the white")
+        ed.xdo("mouseup", 1)
+        ed.wait(lambda st: st["held"] == [] and st["voices"] == 0, "the slide to end")
+        time.sleep(0.3)
+
+        # Two keys at once are two notes; the playhead goes with the newest
+        # that is down. The loop can be nudged under them.
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [55], "the root to sound again")
+        time.sleep(0.4)
+        ed.xdo("keydown", "w")
+        st = ed.wait(lambda st: st["held"] == [55, 62] and st["voices"] == 2 and st["note"] == 62,
+                     "the fifth to sound over it")
+        check(True, "two keys held are two notes sounding together")
+        time.sleep(0.5)
+        ed.key("Left")
+        st = ed.wait(lambda st: st["loop_start"] == ls - 1, "the loop start to be nudged")
+        check(st["held"] == [55, 62] and st["voices"] == 2,
+              "the arrow keys nudge the loop while keys are held")
+        ed.key("Right")
+        ed.xdo("keyup", "w")
+        st = ed.wait(lambda st: st["held"] == [55] and st["note"] == 55 and st["voices"] == 1,
+                     "the fifth to die away under the root")
+        check(st["loop_start"] == ls and ls <= st["note_pos"] < le,
+              "letting go of one key leaves the other holding")
+        ed.xdo("keyup", "comma")
+        ed.wait(lambda st: st["voices"] == 0, "the root to die away")
+        time.sleep(0.3)
+
+        # The ends of what the computer keys reach: an octave below the
+        # root on Z, two octaves above it on ].
+        for name, note in (("z", 43), ("bracketright", 79)):
+            ed.xdo("keydown", name)
+            ed.wait(lambda st: st["held"] == [note] and st["voices"] == 1, "%s to sound" % name)
+            time.sleep(0.6)
+            ed.xdo("keyup", name)
+            ed.wait(lambda st: st["held"] == [] and st["voices"] == 0, "it to die away")
+            time.sleep(0.3)
+        check(True, "Z plays the octave below the root and ] the second octave above it")
+
+        # Page Up takes the playing keys up an octave.
+        ed.key("Page_Up")
+        st = ed.wait(lambda st: st["type_base"] == 55, "the playing keys to go up an octave")
+        check(key_named(st, "G3")[6] == "Z" and key_named(st, "G4")[6] == ","
+              and key_named(st, "G2")[6] == "",
+              "Page Up takes the playing keys up an octave")
+        ed.key("Page_Down")
+        ed.wait(lambda st: st["type_base"] == 43, "the playing keys to come back down")
+
+        # The root note: typed as a note. Letters typed there are its name,
+        # and play nothing.
+        x, y, w, h = st["root_box"]
+        ed.xdo("mousemove", x + 16, y + h // 2)
+        ed.xdo("click", 1)
+        ed.wait(lambda st: st["root_typing"], "the root box to take the keyboard")
+        ed.xdo("key", "ctrl+a")
+        ed.xdo("type", "e3")
+        time.sleep(0.2)
+        st = ed.state()
+        check(st["root"] == 55 and st["held"] == [] and st["voices"] == 0,
+              "typing a note into the root box plays nothing")
+        ed.xdo("key", "Return")
+        st = ed.wait(lambda st: st["root"] == 52 and not st["root_typing"], "the root to be E3")
+        check(st["root_name"] == "E3" and st["modified"] and st["type_base"] == 40
+              and key_named(st, "E3")[6] == "," and key_named(st, "E2")[6] == "Z"
+              and key_named(st, "E5")[6] == "]",
+              "a note typed into the root box becomes the root note, to be saved, and the "
+              "computer keys go with it")
+        ed.xdo("mousemove", x + 16, y + h // 2)
+        ed.xdo("click", 1)
+        ed.wait(lambda st: st["root_typing"], "the root box to take the keyboard again")
+        ed.xdo("key", "ctrl+a")
+        ed.xdo("type", "x9")
+        ed.xdo("key", "Return")
+        st = ed.wait(lambda st: not st["root_typing"], "the root box to give the keyboard back")
+        check(st["root"] == 52, "what is not a note leaves the root as it was")
+        ed.xdo("click", 4)
+        ed.xdo("click", 4)
+        st = ed.wait(lambda st: st["root"] == 54, "the root to step up")
+        ed.xdo("click", 5)
+        st = ed.wait(lambda st: st["root"] == 53, "the root to step down")
+        check(st["root_name"] == "F3" and not st["root_typing"],
+              "scrolling over the root box steps the root a key at a time")
+        ed.set_root("e3")
+
+        # With the root on E3 the E3 key plays the note as recorded, and the
+        # G3 key plays it three semitones up.
+        ed.xdo("mousemove", round(ed.frame_x(s["frames"] // 2)), round(ed.wave_y(0.3)))
+        ed.xdo("keydown", "comma")
+        ed.wait(lambda st: st["held"] == [52], "the new root key to sound")
+        time.sleep(1.2)
+        ed.xdo("keyup", "comma")
+        ed.wait(lambda st: st["voices"] == 0, "it to die away")
+        time.sleep(0.3)
+        ed.xdo("keydown", "slash")
+        ed.wait(lambda st: st["held"] == [55], "G3 to sound")
+        time.sleep(1.0)
+        ed.xdo("keyup", "slash")
+        ed.wait(lambda st: st["voices"] == 0, "it to die away")
+        time.sleep(0.3)
+
+        # The letters that did something in the editor play now, and do it
+        # with Ctrl held.
+        ed.xdo("keydown", "f")
+        st = ed.wait(lambda st: st["held"] == [44], "F to play")
+        check(abs(st["spp"] - s["spp"]) < 1e-6 * s["spp"], "F and the other letters play")
+        ed.xdo("keyup", "f")
+        ed.wait(lambda st: st["voices"] == 0, "it to die away")
+        ed.key("ctrl+z")
+        zoomed = ed.wait(lambda st: st["spp"] < 0.5 * s["spp"], "Ctrl+Z to zoom to the loop")
+        ed.key("ctrl+f")
+        ed.wait(lambda st: st["spp"] > 0.9 * s["spp"], "Ctrl+F to show all")
+        ed.key("ctrl+equal")
+        closer = ed.wait(lambda st: st["spp"] < 0.6 * s["spp"], "Ctrl and = to zoom in")
+        ed.key("ctrl+minus")
+        ed.wait(lambda st: st["spp"] > 0.9 * s["spp"], "Ctrl and - to zoom out")
+        check(zoomed["voices"] == 0 and zoomed["held"] == [] and closer["voices"] == 0,
+              "with Ctrl held Z and F zoom to the loop and show the whole note, = and - "
+              "zoom in and out, and nothing plays")
+
+        # A key held while the loop end is taken back past the playhead goes
+        # on round the shortened loop: with Shift held to place the marker
+        # freely, when the key goes on repeating with Shift, and stepped back
+        # with Ctrl and Shift. The key stays the key of its note throughout:
+        # O held does not open a file when Ctrl comes down beside it.
+        time.sleep(0.3)
+        ed.set_root("g3")
+        ed.xdo("mousemove", round(ed.frame_x(s["frames"] // 2)), round(ed.wave_y(0.3)))
+        ed.drag_marker("start", int(0.2 * rate))
+        wide = ed.drag_marker("end", int(1.8 * rate))
+        for name, note in (("l", 56), ("o", 74)):
+            ed.drag_marker("end", wide["loop_end"])
+            ed.xdo("keydown", name)
+            ed.wait(lambda st: st["held"] == [note] and wide["loop_start"] + 0.3 * rate
+                    < st["note_pos"] < wide["loop_start"] + 0.9 * rate,
+                    "%s to get well into the loop" % name.upper())
+            if name == "l":
+                ed.xdo("keydown", "shift")
+                time.sleep(0.7)  # the held key repeats with Shift down
+                ed.xdo("keyup", "shift")
+                st = ed.drag_marker("end", int(0.4 * rate), steps=30, shift=True)
+                how = "dragged back with Shift"
+            else:
+                ed.xdo("keydown", "ctrl")
+                time.sleep(0.7)  # the held key repeats with Ctrl down
+                ed.xdo("keyup", "ctrl")
+                for _ in range(4):
+                    ed.key("ctrl+shift+Left")
+                st = ed.drag_marker("end", int(0.4 * rate), steps=30)
+                how = "stepped back with Ctrl and Shift, then dragged"
+            short = (st["loop_start"], st["loop_end"])
+            seen, deadline = [], time.time() + 1.5
+            while time.time() < deadline:
+                seen.append(ed.state())
+                time.sleep(0.03)
+            wraps = sum(b["note_pos"] < a["note_pos"] for a, b in zip(seen, seen[1:]))
+            check(short[1] < 0.45 * rate
+                  and all(st["held"] == [note] and st["voices"] == 1
+                          and (st["loop_start"], st["loop_end"]) == short
+                          and short[0] <= st["note_pos"] < short[1] for st in seen)
+                  and wraps >= 3,
+                  "with %s held and the loop end %s past the playhead, the note goes on round "
+                  "the shortened loop (%d times in 1.5 s)" % (name.upper(), how, wraps))
+            ed.xdo("keyup", name)
+            ed.wait(lambda st: st["voices"] == 0, "it to die away")
+            time.sleep(0.3)
+
+        # The keys play with Shift down as without.
+        ed.xdo("keydown", "shift")
+        ed.xdo("keydown", "l")
+        ed.xdo("keydown", "comma")
+        st = ed.wait(lambda st: st["held"] == [55, 56] and st["voices"] == 2,
+                     "L and the comma to play with Shift down")
+        time.sleep(0.4)
+        st = ed.state()
+        check(st["held"] == [55, 56] and st["voices"] == 2,
+              "with Shift down the keys play as they do without it")
+        ed.xdo("keyup", "comma")
+        ed.xdo("keyup", "l")
+        ed.xdo("keyup", "shift")
+        ed.wait(lambda st: st["voices"] == 0 and st["held"] == [], "them to die away")
+
+        time.sleep(0.3)
+        ed.app.terminate()
+        ed.app.wait(timeout=5)
+        out = ed.captured_audio() if capture else None
+
+    if not capture:
+        return
+    notes = [out[a:b] for a, b in sounds(out, rate)]
+    check(len(notes) == 13, "what was heard is what was played, with silence between: three "
+          "single notes, a slide, two notes together, seven more single notes and two "
+          "together (%d)" % len(notes))
+    check(all(len(notes[k]) > 2.5 * rate for k in (10, 11)),
+          "the notes held while the loop end was taken back sounded until their keys were "
+          "let go (%.1f s and %.1f s)" % (len(notes[10]) / rate, len(notes[11]) / rate))
+    root, fifth, octave = notes[0], notes[1], notes[2]
+    release = 0.06 * rate
+
+    # The root key: the note as recorded from its first sample, the attack
+    # once and then the loop with its fade, until the key is let go.
+    def as_recorded(note):
+        start, i, passes, _ = follow_faded([0.0] + list(note), src, rate, ls, le, lag)
+        return i - 1, passes
+    held, passes = as_recorded(root)
+    check(held > 1.8 * rate and len(passes) >= 6 and all(n > 0 for n, _, _ in passes),
+          "the root key plays the note as recorded, sample for sample: the attack once, then "
+          "%d times round the loop with its fade (%.2f s)" % (len(passes), held / rate))
+    check(0.5 * release < len(root) - held <= release + 2,
+          "let go, it dies away in %.0f ms" % ((len(root) - held) * 1000 / rate))
+
+    # A fifth above it is the same thing at the speed of a fifth: the pitch,
+    # and all that the root key played, attack and loop, read at that speed.
+    ratio = 2 ** (7 / 12)
+    a, b = int(0.7 * rate), int(1.4 * rate)
+    cents = 1200 * math.log2(pitch_of(fifth, a, b, rate) / pitch_of(root, a, b, rate))
+    check(abs(cents - 700) < 1.0,
+          "a fifth above the root sounds a fifth above it: %.2f cents" % cents)
+    n = int(min(1.3 * rate, (held - 40) / ratio))
+    peak = max(abs(v) for v in fifth[:n])
+    # The first sample of the note is silence, so what was captured of it
+    # begins a sample or two into what was played.
+    whole = [0.0] + list(root)
+    worst = min(max(abs(fifth[i - late] - sped_up(whole, i * ratio)) for i in range(3, n, 3))
+                for late in (0, 1, 2))
+    rounds = int((n * ratio - ls) / (le - ls))
+    check(worst < 0.003 * peak and rounds >= 5,
+          "and is the root key's note at that speed, the attack and %d times round the loop: "
+          "within %.3f%% of its peak" % (rounds, 100 * worst / peak))
+    period = round(rate / pitch_of(fifth, a, b, rate))
+    lo, hi = level_range(fifth, a, b, period)
+    cycle = round(rate / pitch_of(root, a, b, rate))
+    root_lo, root_hi = level_range(root, a, b, cycle)
+    check(hi - lo < root_hi - root_lo + 0.2,
+          "its level holds as the loop comes round up there, as on the root key (within "
+          "%.2f dB, the root key's within %.2f dB)" % (hi - lo, root_hi - root_lo))
+
+    cents = 1200 * math.log2(pitch_of(octave, int(0.5 * rate), int(0.9 * rate), rate)
+                             / pitch_of(root, a, b, rate))
+    check(abs(cents - 1200) < 1.0,
+          "the key an octave above, pressed with the mouse, sounds an octave above: %.2f cents"
+          % cents)
+
+    # The two notes held together are both there: the root as recorded
+    # until the fifth joins it, then the tone of each, kept within full
+    # scale.
+    both = notes[4]
+    alone = next(i for i, v in enumerate(both) if abs(v - src[i + 1]) > 1e-6)
+    low, high = pitch_of(root, a, b, rate), pitch_of(fifth, a, b, rate)
+    span = (alone + int(0.05 * rate), alone + int(0.3 * rate))
+    before = (alone - int(0.25 * rate), alone)
+    check(alone > 0.3 * rate
+          and tone(both, *before, high, rate) < 0.05 * tone(both, *before, low, rate)
+          and tone(both, *span, high, rate) > 0.5 * tone(both, *span, low, rate)
+          and tone(both, *span, low, rate) > 0.5 * tone(both, *before, low, rate)
+          and max(abs(v) for v in both) <= 1.0,
+          "two keys together are the two notes sounding together, within full scale (the "
+          "fifth at %.2f of the level of the root, peak %.3f)"
+          % (tone(both, *span, high, rate) / tone(both, *span, low, rate),
+             max(abs(v) for v in both)))
+
+    # With the root moved to E3, the E3 key is the note as recorded and the
+    # G3 key is three semitones above it.
+    cents = [1200 * math.log2(pitch_of(notes[k], int(0.25 * rate), int(0.55 * rate), rate)
+                              / pitch_of(root, a, b, rate)) for k in (5, 6)]
+    check(abs(cents[0] + 1200) < 2.0 and abs(cents[1] - 2400) < 2.0,
+          "Z sounds an octave below the root and ] two octaves above it: %.2f and %.2f cents"
+          % tuple(cents))
+    held, passes = as_recorded(notes[7])
+    check(held > 1.1 * rate and len(passes) >= 2,
+          "with the root note set to E3 the E3 key plays the note as recorded (%.2f s)"
+          % (held / rate))
+    cents = 1200 * math.log2(pitch_of(notes[8], int(0.5 * rate), int(0.9 * rate), rate)
+                             / pitch_of(notes[7], int(0.5 * rate), int(0.9 * rate), rate))
+    check(abs(cents - 300) < 1.0,
+          "and the G3 key now sounds three semitones above it: %.2f cents" % cents)
+
+
+def with_key_range(path, low, high):
+    """Writes a copy of the fixture that names the keys it is played on."""
+    with open(FIXTURE, "rb") as f:
+        raw = f.read()
+    raw += b"inst" + struct.pack("<I", 7) + bytes([60, 0, 0, low, high, 1, 127, 0])
+    with open(path, "wb") as f:
+        f.write(raw[:4] + struct.pack("<I", len(raw) - 8) + raw[8:])
+
+
+def test_key_range(data):
+    """Sets a low and a high key: the keys outside them must be dimmed, and
+    silent to the mouse and to the computer keyboard, while the keys from one
+    to the other play as before."""
+    with Editor(capture_audio=True) as ed:
+        s = ed.state()
+        capture = s["audio"] == "disk"
+        if not capture:
+            print("skip key range audio checks: this SDL build cannot capture audio to a file")
+        rate = s["rate"]
+        shown = [k[0] for k in s["keys"]]
+
+        kx = s["keyboard"][0]
+        check((s["low"], s["low_name"], s["high"], s["high_name"]) == (0, "C-1", 127, "G9")
+              and s["dim"] == [] and not s["modified"],
+              "a newly opened note plays on every key: low key %s, high key %s"
+              % (s["low_name"], s["high_name"]))
+        check(all(b[0] + b[2] <= kx and b[2] > 60 and b[3] > 20
+                  for b in (s["root_box"], s["low_box"], s["high_box"]))
+              and s["root_box"][1] < s["low_box"][1] < s["high_box"][1]
+              and s["high_box"][1] + s["high_box"][3] <= 760,
+              "a low key box and a high key box lie with the root note, beside the keyboard")
+        check(len(shown) >= 61, "the keyboard still shows five octaves (%d keys)" % len(shown))
+
+        # A low key and a high key, typed as notes.
+        st = ed.set_key("low", "d3")
+        check(st["low"] == 50 and st["high"] == 127 and st["modified"]
+              and st["dim"] == [n for n in shown if n < 50],
+              "a note typed into the low key box is the lowest key that plays, to be saved; "
+              "the keys below it are dimmed")
+        st = ed.set_key("high", "a#4")
+        check(st["low"] == 50 and st["high"] == 70
+              and st["dim"] == [n for n in shown if n < 50 or n > 70]
+              and st["root"] == 55 and st["type_base"] == 43,
+              "a note typed into the high key box is the highest; the keys above it are "
+              "dimmed, and the root and the computer keys stay where they were")
+        check(st["keys_note"].startswith("B to 7 play D3 to A#4"),
+              "what the computer keys are said to play is what sounds: %r" % st["keys_note"])
+        ed.xdo("mousemove", round(ed.frame_x(s["frames"] // 2)), round(ed.wave_y(0.3)))
+        time.sleep(0.2)
+        px = ed.pixels()
+        if px:
+            def face(name, dx=3):
+                _, _, x, y, w, h, _ = key_named(st, name)
+                return px(x + dx, y + h - 6)
+            dim, lit = [face(n) for n in ("C3", "B4", "G2")], [face(n) for n in ("D3", "A4")]
+            check(all(max(c) < 120 for c in dim) and all(min(c) > 180 for c in lit),
+                  "the white keys outside the range are dimmed (%r against %r)"
+                  % (dim[0], lit[0]))
+            dim, lit = face("C#3"), face("D#3")
+            check(all(d > v + 6 for d, v in zip(dim, lit)) and max(dim) < 90,
+                  "and the black keys outside it (%r against %r)" % (dim, lit))
+
+        def silent(what, wait=0.5):
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                now = ed.state()
+                if now["held"] or now["voices"] or now["note"] != -1 \
+                        or not now["status"].startswith("Stopped"):
+                    raise AssertionError("%s sounded: %r" % (what, now))
+                time.sleep(0.03)
+
+        # The keys outside the range are silent to the computer keyboard,
+        # held long enough to repeat, and the keys at its ends play.
+        for name, what in (("z", "G2"), ("v", "C3"), ("u", "B4"), ("bracketright", "G5")):
+            ed.xdo("keydown", name)
+            silent("%s, below or above the range," % what, 0.8 if name == "z" else 0.4)
+            ed.xdo("keyup", name)
+        check(True, "the computer keys of G2, C3, B4 and G5, outside the range, are silent")
+        for name, note in (("b", 50), ("7", 70)):
+            ed.xdo("keydown", name)
+            now = ed.wait(lambda st: st["held"] == [note] and st["voices"] == 1
+                          and st["note"] == note, "%s to sound" % name)
+            time.sleep(0.9)
+            ed.xdo("keyup", name)
+            ed.wait(lambda st: st["held"] == [] and st["voices"] == 0, "it to die away")
+            time.sleep(0.3)
+        check(True, "the computer keys of the low key D3 and the high key A#4 play")
+
+        # And to the mouse: pressed, and slid onto from a key that plays.
+        for name in ("C3", "C#3", "B4"):
+            x, y = key_spot(st, name)
+            ed.xdo("mousemove", x, key_named(st, name)[3] + 20 if "#" in name else y)
+            ed.xdo("mousedown", 1)
+            silent("%s under the mouse" % name, 0.4)
+            ed.xdo("mouseup", 1)
+        check(True, "pressing C3, C#3 or B4 with the mouse, outside the range, is silent")
+        ed.xdo("mousemove", *key_spot(st, "C3"))
+        ed.xdo("mousedown", 1)
+        silent("C3 under the mouse", 0.3)
+        ed.xdo("mousemove", *key_spot(st, "D3"))
+        ed.wait(lambda st: st["held"] == [50] and st["voices"] == 1,
+                "the mouse to slide onto the low key")
+        time.sleep(0.5)
+        ed.xdo("mousemove", *key_spot(st, "C3"))
+        ed.wait(lambda st: st["held"] == [] and st["voices"] == 0,
+                "the mouse to slide back off the low key")
+        silent("C3 slid onto", 0.3)
+        ed.xdo("mouseup", 1)
+        check(True, "sliding the mouse from a dimmed key onto the low key sounds it, and "
+                    "sliding back off lets it go")
+        time.sleep(0.3)
+
+        # A key that is down when a bound moves past it falls silent, and is
+        # not struck again as it repeats, or when the bound moves back.
+        x, y, w, h = st["low_box"]
+        ed.xdo("mousemove", x + 16, y + h // 2)
+        ed.xdo("keydown", "b")
+        ed.wait(lambda st: st["held"] == [50] and st["voices"] == 1, "D3 to sound")
+        down = time.time()
+        time.sleep(0.5)
+        ed.xdo("click", 4)
+        ed.xdo("click", 4)
+        now = ed.wait(lambda st: st["low"] == 52 and st["held"] == [] and st["voices"] == 0,
+                      "the low key to step past the key that is down")
+        cut = time.time()
+        check(now["low_name"] == "E3" and not now["low_typing"] and 50 in now["dim"],
+              "scrolling over the low key box steps it a key at a time; a key that is down "
+              "when the low key passes it falls silent")
+        silent("D3, below the low key and still down,", 0.8)
+        ed.xdo("click", 5)
+        ed.xdo("click", 5)
+        ed.wait(lambda st: st["low"] == 50, "the low key to step back")
+        silent("D3, still down from before,", 0.5)
+        ed.xdo("keyup", "b")
+        up = time.time()
+        time.sleep(0.2)
+        ed.xdo("keydown", "b")
+        ed.wait(lambda st: st["held"] == [50] and st["voices"] == 1, "D3 to sound again")
+        time.sleep(0.4)
+        ed.xdo("keyup", "b")
+        ed.wait(lambda st: st["held"] == [] and st["voices"] == 0, "it to die away")
+        check(True, "it stays silent until it is pressed again, inside the range")
+        time.sleep(0.3)
+
+        # Neither bound goes past the other, and what is not a note changes
+        # nothing.
+        st = ed.set_key("low", "c6", becomes="a#4")
+        check(st["low"] == 70 and st["high"] == 70 and st["dim"] == [n for n in shown if n != 70],
+              "a low key typed above the high key stops at the high key: one key plays")
+        ed.xdo("click", 4)
+        time.sleep(0.3)
+        check(ed.state()["low"] == 70, "and scrolling takes it no higher")
+        ed.set_key("low", "d3")
+        st = ed.set_key("high", "c2", becomes="d3")
+        check(st["low"] == 50 and st["high"] == 50,
+              "a high key typed below the low key stops at the low key")
+        st = ed.set_key("high", "x9", becomes="d3")
+        check(st["high"] == 50, "what is not a note leaves the high key as it was")
+        st = ed.set_key("high", "a#4")
+
+        # The root itself can be left outside the range: it is silent too.
+        st = ed.set_key("low", "a3")
+        check(st["root"] == 55 and 55 in st["dim"]
+              and st["keys_note"].startswith(". to 7 play A3 to A#4"),
+              "the low key can be set above the root, which is then dimmed with the rest")
+        ed.xdo("mousemove", round(ed.frame_x(s["frames"] // 2)), round(ed.wave_y(0.3)))
+        ed.xdo("keydown", "comma")
+        silent("the root, below the low key,", 0.4)
+        ed.xdo("keyup", "comma")
+        ed.xdo("keydown", "period")
+        ed.wait(lambda st: st["held"] == [57] and st["voices"] == 1, "A3 to sound")
+        time.sleep(0.9)
+        ed.xdo("keyup", "period")
+        ed.wait(lambda st: st["held"] == [] and st["voices"] == 0, "it to die away")
+        check(True, "the root key is silent outside the range, and the keys inside it play")
+
+        time.sleep(0.3)
+        ed.app.terminate()
+        ed.app.wait(timeout=5)
+        out = ed.captured_audio() if capture else None
+
+    # A file that names the keys it is played on opens with them.
+    tmp = tempfile.mkdtemp(prefix="loopbench-range-")
+    path = os.path.join(tmp, "ranged.wav")
+    try:
+        with_key_range(path, 48, 72)
+        with Editor(path=path) as ed:
+            s = ed.state()
+            check((s["low_name"], s["high_name"]) == ("C3", "C5") and not s["modified"]
+                  and s["dim"] == [k[0] for k in s["keys"] if not 48 <= k[0] <= 72]
+                  and s["root"] == 55,
+                  "a file that names its low and high keys opens with them: %s to %s"
+                  % (s["low_name"], s["high_name"]))
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+        os.rmdir(tmp)
+
+    if not capture:
+        return
+    notes = [out[a:b] for a, b in sounds(out, rate)]
+    check(len(notes) == 6, "all that was heard is the keys inside the range: D3, A#4, D3 "
+          "under the mouse, D3 twice more and A3 (%d notes)" % len(notes))
+    def cents(k, other):
+        return 1200 * math.log2(pitch_of(notes[k], int(0.3 * rate), int(0.7 * rate), rate)
+                                / pitch_of(notes[other], int(0.3 * rate), int(0.7 * rate), rate))
+    check(abs(cents(1, 0) - 2000) < 5 and abs(cents(5, 0) - 700) < 5,
+          "at their own pitches: A#4 is %.1f cents above D3, and A3 %.1f"
+          % (cents(1, 0), cents(5, 0)))
+    check(len(notes[3]) < (cut - down + 0.3) * rate and len(notes[3]) < (up - down - 0.8) * rate,
+          "the key the low key passed sounded for %.2f s of the %.2f s it was down"
+          % (len(notes[3]) / rate, up - down))
+
+
 def main():
     data = read_mono(FIXTURE)
+    test_keyboard(data)
+    test_key_range(data)
     test_audio_stream(data)
     test_shorten_held(data)
     test_loop_fade(data)

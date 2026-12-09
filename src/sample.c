@@ -11,6 +11,7 @@
 
 #define SMPL_HEADER 36
 #define SMPL_LOOP 24
+#define INST_SIZE 7 /* key, fine tuning, gain, low and high key, low and high velocity */
 
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static uint32_t rd32(const uint8_t *p)
@@ -119,8 +120,10 @@ Sample *sample_load(const char *path, char **err)
     int tag = 0, channels = 0, rate = 0, bits = 0;
     const uint8_t *data = NULL;
     size_t data_size = 0;
-    bool has_fmt = false, has_loop = false;
-    uint32_t smpl_start = 0, smpl_end = 0;
+    bool has_fmt = false, has_loop = false, has_root = false;
+    uint32_t smpl_start = 0, smpl_end = 0, smpl_root = 0;
+    int key_low = 0, key_high = 127;
+    bool has_keys = false, seen_inst = false;
 
     size_t off = 12;
     Chunk c;
@@ -136,11 +139,19 @@ Sample *sample_load(const char *path, char **err)
         } else if (!memcmp(c.id, "data", 4) && !data) {
             data = c.body;
             data_size = c.size;
-        } else if (!memcmp(c.id, "smpl", 4) && c.size >= SMPL_HEADER + SMPL_LOOP &&
-                   rd32(c.body + 28) >= 1) {
-            smpl_start = rd32(c.body + SMPL_HEADER + 8);
-            smpl_end = rd32(c.body + SMPL_HEADER + 12);
-            has_loop = true;
+        } else if (!memcmp(c.id, "smpl", 4) && c.size >= SMPL_HEADER) {
+            smpl_root = rd32(c.body + 12);
+            has_root = smpl_root <= 127;
+            if (c.size >= SMPL_HEADER + SMPL_LOOP && rd32(c.body + 28) >= 1) {
+                smpl_start = rd32(c.body + SMPL_HEADER + 8);
+                smpl_end = rd32(c.body + SMPL_HEADER + 12);
+                has_loop = true;
+            }
+        } else if (!memcmp(c.id, "inst", 4) && c.size >= INST_SIZE && !seen_inst) {
+            seen_inst = true;
+            key_low = c.body[3];
+            key_high = c.body[4];
+            has_keys = key_low <= key_high && key_high <= 127;
         }
     }
 
@@ -220,6 +231,11 @@ Sample *sample_load(const char *path, char **err)
         if (s->loop_end > frames)
             s->loop_end = frames;
     }
+    s->has_root = has_root;
+    s->root_note = has_root ? (int)smpl_root : 60;
+    s->has_keys = has_keys;
+    s->key_low = has_keys ? key_low : 0;
+    s->key_high = has_keys ? key_high : 127;
 
     build_peaks(s);
     return s;
@@ -247,13 +263,23 @@ void sample_free(Sample *s)
 static bool put(FILE *f, const void *p, size_t n) { return fwrite(p, 1, n, f) == n; }
 
 bool sample_save(const Sample *s, const char *path, int64_t loop_start, int64_t loop_end,
-                 char **err)
+                 int root_note, int key_low, int key_high, char **err)
 {
-    /* Keep the file's own smpl header (root note, tuning) when it has one. */
+    root_note = root_note < 0 ? 0 : root_note > 127 ? 127 : root_note;
+    key_low = key_low < 0 ? 0 : key_low > 127 ? 127 : key_low;
+    key_high = key_high < key_low ? key_low : key_high > 127 ? 127 : key_high;
+
+    /* Keep the rest of the file's own smpl header (tuning) when it has one. */
     uint8_t smpl[SMPL_HEADER + SMPL_LOOP];
     memset(smpl, 0, sizeof smpl);
     wr32(smpl + 8, (uint32_t)(1000000000.0 / s->rate + 0.5));
-    wr32(smpl + 12, 60);
+
+    /* The keys the note is played on go in an inst chunk, which is where
+     * samplers read them. A file that has one keeps it, with its tuning, gain
+     * and velocities; a file that has none is given one once the keys are
+     * fewer than all of them. */
+    uint8_t inst[INST_SIZE + 1] = {0, 0, 0, 0, 127, 1, 127, 0};
+    bool had_inst = false;
 
     uint64_t total = 4;
     size_t off = 12;
@@ -262,10 +288,20 @@ bool sample_save(const Sample *s, const char *path, int64_t loop_start, int64_t 
         if (!memcmp(c.id, "smpl", 4)) {
             if (c.size >= SMPL_HEADER)
                 memcpy(smpl, c.body, SMPL_HEADER);
+        } else if (!memcmp(c.id, "inst", 4) && (had_inst || c.size < INST_SIZE)) {
+            /* A second one, or one cut short: not kept. */
         } else {
+            had_inst = had_inst || !memcmp(c.id, "inst", 4);
             total += 8 + c.size + (c.size & 1);
         }
     }
+    bool add_inst = !had_inst && (key_low > 0 || key_high < 127);
+    inst[0] = (uint8_t)root_note;
+    inst[3] = (uint8_t)key_low;
+    inst[4] = (uint8_t)key_high;
+    if (add_inst)
+        total += 8 + sizeof inst;
+    wr32(smpl + 12, (uint32_t)root_note);
     wr32(smpl + 28, 1); /* one loop */
     wr32(smpl + 32, 0); /* no sampler-specific data */
     wr32(smpl + SMPL_HEADER + 8, (uint32_t)loop_start);
@@ -298,16 +334,32 @@ bool sample_save(const Sample *s, const char *path, int64_t loop_start, int64_t 
     memcpy(hdr + 8, "WAVE", 4);
     bool ok = put(f, hdr, 12);
     off = 12;
+    bool put_inst = false;
     while (ok && next_chunk(s->raw, s->raw_len, &off, &c)) {
-        if (!memcmp(c.id, "smpl", 4))
+        bool is_inst = !memcmp(c.id, "inst", 4);
+        if (!memcmp(c.id, "smpl", 4) || (is_inst && (put_inst || c.size < INST_SIZE)))
             continue;
         memcpy(ch, c.id, 4);
         wr32(ch + 4, (uint32_t)c.size);
-        ok = put(f, ch, 8) && put(f, c.body, c.size) && (!(c.size & 1) || put(f, &pad, 1));
+        ok = put(f, ch, 8);
+        if (is_inst) {
+            /* The file's own, with the root and the keys set in it. */
+            const uint8_t head[5] = {inst[0], c.body[1], c.body[2], inst[3], inst[4]};
+            ok = ok && put(f, head, sizeof head) && put(f, c.body + 5, c.size - 5);
+            put_inst = true;
+        } else {
+            ok = ok && put(f, c.body, c.size);
+        }
+        ok = ok && (!(c.size & 1) || put(f, &pad, 1));
     }
     memcpy(ch, "smpl", 4);
     wr32(ch + 4, sizeof smpl);
     ok = ok && put(f, ch, 8) && put(f, smpl, sizeof smpl);
+    if (add_inst) {
+        memcpy(ch, "inst", 4);
+        wr32(ch + 4, INST_SIZE);
+        ok = ok && put(f, ch, 8) && put(f, inst, sizeof inst);
+    }
 
     struct stat st;
     mode_t mode;
@@ -409,6 +461,62 @@ double sample_match(const Sample *s, int64_t loop_start, int64_t loop_end, int64
         return 1; /* silence matches silence */
     double m = 1 - sqrt(apart / both);
     return m > 0 ? m : 0;
+}
+
+double sample_pitch(const Sample *s)
+{
+    /* A stretch from the middle of the sustained part, a tenth of a second
+     * long, against itself taken later and later, as far as the cycle of a
+     * note of 25 Hz. */
+    int64_t ls, le;
+    sample_default_loop(s, &ls, &le);
+    int64_t reach = s->rate / 25, n = s->rate / 10;
+    if (reach > s->frames / 3) reach = s->frames / 3;
+    if (n > s->frames - reach - 1) n = s->frames - reach - 1;
+    int64_t from = (ls + le) / 2 - (n + reach) / 2;
+    if (from > s->frames - n - reach - 1) from = s->frames - n - reach - 1;
+    if (from < 0) from = 0;
+    if (reach < 4 || n < 16)
+        return 0;
+
+    /* How alike the two are at each lag, from 1 for the same wave down to
+     * -1: twice their product next to the size of the two together. */
+    const float *x = s->mix + from;
+    double *like = malloc(sizeof(double) * (size_t)(reach + 1));
+    double aa = 0, bb = 0;
+    for (int64_t i = 0; i < n; i++)
+        aa += (double)x[i] * x[i];
+    bb = aa;
+    for (int64_t lag = 0; lag <= reach; lag++) {
+        double ab = 0;
+        for (int64_t i = 0; i < n; i++)
+            ab += (double)x[i] * x[i + lag];
+        like[lag] = aa + bb > 0 ? 2 * ab / (aa + bb) : 0;
+        bb += (double)x[n + lag] * x[n + lag] - (double)x[lag] * x[lag];
+    }
+
+    /* The wave repeats at each of its cycles, at two of them, at three: the
+     * first lag that is about as good as the best is one cycle. Lags before
+     * the two have first come apart are the wave against itself. */
+    int64_t lag = 1, pick = 0;
+    double best = 0;
+    while (lag < reach && like[lag] > 0) lag++;
+    for (int64_t i = lag; i < reach; i++)
+        if (like[i] > best) best = like[i];
+    for (int64_t i = lag; i < reach && best >= 0.6; i++) {
+        if (like[i] >= 0.9 * best && like[i] >= like[i - 1] && like[i] >= like[i + 1]) {
+            pick = i;
+            break;
+        }
+    }
+    double hz = 0;
+    if (pick) {
+        double before = like[pick - 1], after = like[pick + 1];
+        double bend = before - 2 * like[pick] + after;
+        hz = s->rate / ((double)pick + (bend < 0 ? 0.5 * (before - after) / bend : 0));
+    }
+    free(like);
+    return hz;
 }
 
 void sample_default_loop(const Sample *s, int64_t *loop_start, int64_t *loop_end)

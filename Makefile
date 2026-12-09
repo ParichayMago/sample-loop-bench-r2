@@ -5,8 +5,8 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Wno-unused-parameter
 GUI_CFLAGS := $(shell pkg-config --cflags gtk+-3.0 sdl2)
 GUI_LIBS := $(shell pkg-config --libs gtk+-3.0 sdl2) -lm
 
-CORE := src/sample.c src/engine.c
-HEADERS := src/sample.h src/engine.h
+CORE := src/sample.c src/engine.c src/keys.c
+HEADERS := src/sample.h src/engine.h src/keys.h
 
 all: build/loopbench
 

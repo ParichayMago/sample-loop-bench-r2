@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "engine.h"
+#include "keys.h"
 #include "sample.h"
 
 #define APP_NAME "Sample Loop Bench"
@@ -28,6 +29,18 @@
 #define NUDGE_READOUT_MS 3000
 #define NUDGE_COARSE 10 /* steps an arrow key takes with Shift held */
 
+#define KEYBOARD_H 116       /* the keyboard, with the strip above its keys */
+#define KEYS_STRIP 18    /* where the root key is pointed out */
+#define KEY_MIN_W 26.0   /* a white key is at least this wide */
+#define KEYS_OCTAVES 5   /* as many octaves are shown as there is room for, up to this */
+#define ROOT_DEFAULT 60
+#define KEY_DIM 0.7      /* how far a white key that does not play is darkened */
+/* The computer keys that play, when they have a note: the rows from Z and
+ * from Q for the white keys, and the row above each for the black ones. */
+#define TYPED_KEYS "zxcvbnm,./asdfghjkl;'qwertyuiop[]1234567890-="
+#define TYPED_MAX 24
+enum { HELD_MOUSE = 1, HELD_TYPED = 2 };
+
 /* What can be moved: either marker, or the whole loop at the length it has. */
 enum { MARK_NONE = -1, MARK_START = 0, MARK_END = 1, MARK_LOOP = 2 };
 
@@ -43,12 +56,18 @@ static const Color C_START = {0.370, 0.830, 0.550};
 static const Color C_END = {1.000, 0.560, 0.370};
 static const Color C_PLAY = {1.000, 0.945, 0.660};
 static const Color C_FADE = {0.780, 0.600, 1.000};
+static const Color C_KEY = {0.840, 0.855, 0.885};
+static const Color C_KEY_BLACK = {0.120, 0.130, 0.158};
+static const Color C_KEY_INK = {0.130, 0.145, 0.180};
+static const Color C_ROOT = {0.560, 0.830, 1.000};
+static const Color C_KEY_DIM_BLACK = {0.170, 0.182, 0.212}; /* a black key that does not play */
 
 typedef struct {
     GtkWidget *win, *wave, *overview, *seam;
     GtkWidget *save_btn, *play_btn, *play_img, *play_lbl, *loop_btn, *snap_btn;
     GtkWidget *fade_spin, *fade_note;
-    gboolean fade_stepping; /* the fade box's - or + is held down, without typing in it */
+    GtkWidget *stepping; /* the box whose - or + is held down, without typing in it */
+    GtkWidget *keys_box, *keyboard, *root_spin, *low_spin, *high_spin, *keys_note;
     GtkWidget *zoom_in_btn, *zoom_out_btn, *fit_btn, *zoom_loop_btn;
     GtkWidget *info, *loop_label, *pos_label, *audio_label;
 
@@ -74,6 +93,21 @@ typedef struct {
     int64_t play_lag;  /* how far the two sides of that fade are out of step */
     double play_like;  /* how alike they are once in step */
     int64_t shown_pos;
+
+    Keys keys;                 /* the notes sounding from the keyboard */
+    int root;                  /* the key that plays the note as recorded */
+    int low, high;             /* the lowest and highest keys that play; those outside are silent */
+    int type_base;             /* the lowest note the computer keys play: octaves from the root */
+    char type_key[NOTE_MAX + 1]; /* the computer key that plays each note, or 0 */
+    guint8 held[NOTE_MAX + 1]; /* what holds each key down: HELD_MOUSE, HELD_TYPED */
+    struct {
+        guint code; /* a computer key that is down */
+        int note;   /* the key it pressed */
+    } typed[TYPED_MAX];
+    int typed_n;
+    gboolean mouse_down; /* the mouse is pressing keys */
+    int mouse_note;      /* the key under it, or -1 */
+    int key_note;        /* the key whose note the playhead shows, or -1 */
 
     double view_start; /* frame at the left edge of the waveform */
     double spp;        /* frames per pixel */
@@ -232,9 +266,23 @@ static void pitch_text(const App *a, char *buf, size_t n)
                    a->pitch_cents > 0 ? "sharp" : "flat");
 }
 
+/* The note whose playhead is shown: the one from the key pressed last that
+ * is still down, and when no key is, the one Play plays. */
+static const Engine *shown_engine(const App *a)
+{
+    const Voice *v = keys_newest(&a->keys);
+    return v ? &v->eng : &a->eng;
+}
+
+/* TRUE while there is a playhead to show: Play is on, or a key is down. */
+static gboolean head_moving(const App *a)
+{
+    return a->ui_playing || a->key_note >= 0;
+}
+
 static void read_pass(App *a)
 {
-    const Engine *e = &a->eng;
+    const Engine *e = shown_engine(a);
     gboolean fading = e->playing && e->xf_len && !e->xf_dying;
     a->play_wrap = e->wrap_at;
     a->play_fade = fading ? e->xf_len : 0;
@@ -248,7 +296,9 @@ static void read_pass(App *a)
 static void audio_cb(void *ud, Uint8 *stream, int len)
 {
     App *a = ud;
-    engine_render(&a->eng, (float *)stream, len / (int)(sizeof(float) * a->eng.channels));
+    int frames = len / (int)(sizeof(float) * a->eng.channels);
+    engine_render(&a->eng, (float *)stream, frames);
+    keys_mix(&a->keys, (float *)stream, frames);
 }
 
 static void audio_lock(App *a) { if (a->dev) SDL_LockAudioDevice(a->dev); }
@@ -453,9 +503,17 @@ static void update_pos_label(App *a, int64_t pos)
         gtk_label_set_text(GTK_LABEL(a->pos_label), "");
         return;
     }
+    char what[24] = "Stopped";
+    if (a->key_note >= 0) {
+        char name[8];
+        note_name(a->key_note, name, sizeof name);
+        g_snprintf(what, sizeof what, "Playing %s", name);
+    } else if (a->ui_playing) {
+        g_strlcpy(what, "Playing", sizeof what);
+    }
     char *m = g_markup_printf_escaped(
-        "<span font_features='tnum=1'><b>%s</b>  %.3f s</span>",
-        a->ui_playing ? "Playing" : "Stopped", pos / (double)a->smp->rate);
+        "<span font_features='tnum=1'><b>%s</b>  %.3f s</span>", what,
+        pos / (double)a->smp->rate);
     gtk_label_set_markup(GTK_LABEL(a->pos_label), m);
     g_free(m);
     a->shown_pos = pos;
@@ -471,6 +529,7 @@ static void update_sensitivity(App *a)
     gtk_widget_set_visible(a->overview, on);
     gtk_widget_set_visible(a->info, on);
     gtk_widget_set_visible(a->seam, on);
+    gtk_widget_set_visible(a->keys_box, on);
 }
 
 static void sync_play_ui(App *a, gboolean playing)
@@ -493,6 +552,7 @@ static void set_loop(App *a, int64_t s, int64_t e, gboolean by_user)
     a->loop_e = e;
     audio_lock(a);
     engine_set_loop(&a->eng, s, e);
+    keys_set_loop(&a->keys, s, e);
     read_pass(a);
     audio_unlock(a);
     if (by_user && !a->modified) {
@@ -644,11 +704,13 @@ static void set_playing(App *a, gboolean on)
     else
         engine_stop(&a->eng);
     audio_unlock(a);
-    a->play_pos = a->cursor;
-    a->play_wrap = a->loop_e;
-    a->play_fade = 0;
     sync_play_ui(a, on);
-    update_pos_label(a, a->cursor);
+    if (a->key_note < 0) { /* or the playhead is with the key that is down */
+        a->play_pos = a->cursor;
+        a->play_wrap = a->loop_e;
+        a->play_fade = 0;
+        update_pos_label(a, a->cursor);
+    }
     ensure_tick(a);
     queue_all(a);
 }
@@ -659,10 +721,12 @@ static void set_cursor_pos(App *a, int64_t pos)
     audio_lock(a);
     engine_seek(&a->eng, a->cursor);
     audio_unlock(a);
-    a->play_pos = a->cursor;
-    a->play_wrap = a->loop_e;
-    a->play_fade = 0;
-    if (!a->ui_playing)
+    if (a->key_note < 0) {
+        a->play_pos = a->cursor;
+        a->play_wrap = a->loop_e;
+        a->play_fade = 0;
+    }
+    if (!head_moving(a))
         update_pos_label(a, a->cursor);
     queue_all(a);
 }
@@ -677,10 +741,13 @@ static gboolean on_tick(GtkWidget *w, GdkFrameClock *clock, gpointer ud)
 
     audio_lock(a);
     gboolean playing = a->eng.playing;
-    int64_t pos = a->eng.pos;
+    const Voice *key = keys_newest(&a->keys);
+    int note = key ? key->note : -1;
+    int64_t pos = shown_engine(a)->pos;
     read_pass(a);
     audio_unlock(a);
     a->play_pos = pos;
+    gboolean moving = playing || note >= 0;
 
     if (a->drag != MARK_NONE) {
         /* Scroll the view when a marker is dragged against its edge. */
@@ -701,19 +768,20 @@ static gboolean on_tick(GtkWidget *w, GdkFrameClock *clock, gpointer ud)
         }
     }
 
-    if (playing != a->ui_playing) {
+    if (playing != a->ui_playing || note != a->key_note) {
         sync_play_ui(a, playing);
-        update_pos_label(a, playing ? pos : a->cursor);
+        a->key_note = note;
+        update_pos_label(a, moving ? pos : a->cursor);
         queue_all(a);
     }
-    if (playing) {
+    if (moving) {
         if (llabs(pos - a->shown_pos) >= a->smp->rate / 20)
             update_pos_label(a, pos);
         gtk_widget_queue_draw(a->wave);
         gtk_widget_queue_draw(a->overview);
     }
 
-    if (!playing && a->drag == MARK_NONE) {
+    if (!moving && a->drag == MARK_NONE) {
         a->tick_id = 0;
         return G_SOURCE_REMOVE;
     }
@@ -1028,7 +1096,7 @@ static void draw_fade(App *a, cairo_t *cr, double top, double h, int W, int64_t 
  * pass had begun to fade. */
 static gboolean pass_finishing(const App *a)
 {
-    return a->ui_playing && a->play_wrap != a->loop_e && a->play_pos < a->play_wrap &&
+    return head_moving(a) && a->play_wrap != a->loop_e && a->play_pos < a->play_wrap &&
            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn));
 }
 
@@ -1186,7 +1254,7 @@ static gboolean wave_draw(GtkWidget *w, cairo_t *cr, App *a)
      * played is blending if that is somewhere else. */
     int64_t fade = fade_frames(a);
     draw_fade(a, cr, top, h, W, a->loop_e, a->loop_s, fade, a->fade_lag, a->fade_like, 1);
-    if (a->ui_playing && a->play_fade &&
+    if (head_moving(a) && a->play_fade &&
         (a->play_wrap != a->loop_e || a->play_into != a->loop_s || a->play_fade > fade))
         draw_fade(a, cr, top, h, W, a->play_wrap, a->play_into, a->play_fade, a->play_lag,
                   a->play_like, 0.55);
@@ -1200,16 +1268,17 @@ static gboolean wave_draw(GtkWidget *w, cairo_t *cr, App *a)
 
     /* Where Play starts from, and the moving playhead. */
     double xc = floor(s2x(a, a->cursor)) + 0.5;
-    double xp = a->ui_playing ? floor(s2x(a, a->play_pos)) + 0.5 : xc;
-    set_color(cr, C_PLAY, a->ui_playing ? 0.55 : 1);
+    gboolean moving = head_moving(a);
+    double xp = moving ? floor(s2x(a, a->play_pos)) + 0.5 : xc;
+    set_color(cr, C_PLAY, moving ? 0.55 : 1);
     cairo_move_to(cr, xc - 5, RULER_H - 9);
     cairo_line_to(cr, xc + 5, RULER_H - 9);
     cairo_line_to(cr, xc, RULER_H - 1);
     cairo_close_path(cr);
     cairo_fill(cr);
-    set_color(cr, C_PLAY, a->ui_playing ? 1 : 0.6);
+    set_color(cr, C_PLAY, moving ? 1 : 0.6);
     cairo_set_line_width(cr, 1);
-    cairo_move_to(cr, xp, a->ui_playing ? 0 : RULER_H);
+    cairo_move_to(cr, xp, moving ? 0 : RULER_H);
     cairo_line_to(cr, xp, H);
     cairo_stroke(cr);
 
@@ -1269,8 +1338,8 @@ static gboolean overview_draw(GtkWidget *w, cairo_t *cr, App *a)
         cairo_stroke(cr);
     }
 
-    double xp = floor((a->ui_playing ? a->play_pos : a->cursor) * k) + 0.5;
-    set_color(cr, C_PLAY, a->ui_playing ? 1 : 0.6);
+    double xp = floor((head_moving(a) ? a->play_pos : a->cursor) * k) + 0.5;
+    set_color(cr, C_PLAY, head_moving(a) ? 1 : 0.6);
     cairo_move_to(cr, xp, 0);
     cairo_line_to(cr, xp, H);
     cairo_stroke(cr);
@@ -1446,23 +1515,37 @@ static void on_fade_changed(GtkSpinButton *sb, App *a)
         return;
     audio_lock(a);
     engine_set_fade(&a->eng, fade_want(a));
+    keys_set_fade(&a->keys, fade_want(a));
     audio_unlock(a);
     update_loop_label(a);
     queue_all(a);
 }
 
-static gboolean fade_typing(App *a)
+/* The fade box and the boxes that hold a note are typed in alike. */
+static gboolean box_typing(App *a, GtkWidget *box)
 {
-    return gtk_window_get_focus(GTK_WINDOW(a->win)) == a->fade_spin;
+    return gtk_window_get_focus(GTK_WINDOW(a->win)) == box;
 }
 
-/* Takes the keyboard away from the fade box, so that keys go to the editor. */
-static void fade_unfocus(App *a)
+static gboolean fade_typing(App *a) { return box_typing(a, a->fade_spin); }
+
+/* The box a note is being typed into, the root or the low or high key, or
+ * NULL. */
+static GtkWidget *note_box_typing(App *a)
 {
-    if (fade_typing(a))
-        gtk_window_set_focus(GTK_WINDOW(a->win), NULL);
-    gtk_editable_select_region(GTK_EDITABLE(a->fade_spin), 0, 0);
+    GtkWidget *f = gtk_window_get_focus(GTK_WINDOW(a->win));
+    return f && (f == a->root_spin || f == a->low_spin || f == a->high_spin) ? f : NULL;
 }
+
+/* Takes the keyboard away from a box, so that keys go to the editor. */
+static void box_unfocus(App *a, GtkWidget *box)
+{
+    if (box_typing(a, box))
+        gtk_window_set_focus(GTK_WINDOW(a->win), NULL);
+    gtk_editable_select_region(GTK_EDITABLE(box), 0, 0);
+}
+
+static void fade_unfocus(App *a) { box_unfocus(a, a->fade_spin); }
 
 /* Ends typing in the fade box, taking what was typed as the fade or putting
  * back the fade there was. */
@@ -1480,10 +1563,11 @@ static void fade_done(App *a, gboolean keep)
     fade_unfocus(a);
 }
 
-/* Stepping the fade with the box's buttons or the scroll wheel is not typing
- * in it: the keyboard stays with the editor, so the arrow keys go on moving
- * the markers. Clicking into the number is what starts typing. */
-static gboolean fade_press(GtkWidget *w, GdkEventButton *ev, App *a)
+/* Stepping a box with its buttons or the scroll wheel is not typing in it:
+ * the keyboard stays with the editor, so the arrow keys go on moving the
+ * markers and the playing keys go on playing. Clicking into the number or
+ * the note is what starts typing. */
+static gboolean box_press(GtkWidget *w, GdkEventButton *ev, App *a)
 {
     GtkAllocation al;
     GdkRectangle text;
@@ -1494,7 +1578,7 @@ static gboolean fade_press(GtkWidget *w, GdkEventButton *ev, App *a)
     gtk_entry_get_text_area(GTK_ENTRY(w), &text);
     gdk_window_get_origin(gtk_widget_get_window(w), &ox, &oy);
     double x = ev->x_root - ox - al.x;
-    a->fade_stepping = !fade_typing(a) && (x < text.x || x >= text.x + text.width);
+    a->stepping = !box_typing(a, w) && (x < text.x || x >= text.x + text.width) ? w : NULL;
     return FALSE;
 }
 
@@ -1504,11 +1588,25 @@ static gboolean fade_unfocus_idle(gpointer ud)
     return G_SOURCE_REMOVE;
 }
 
-static gboolean fade_release(GtkWidget *w, GdkEventButton *ev, App *a)
+static void note_boxes_unfocus(App *a)
 {
-    if (a->fade_stepping) {
-        a->fade_stepping = FALSE;
-        g_idle_add(fade_unfocus_idle, a); /* once the box has dealt with the release */
+    box_unfocus(a, a->root_spin);
+    box_unfocus(a, a->low_spin);
+    box_unfocus(a, a->high_spin);
+}
+
+static gboolean notes_unfocus_idle(gpointer ud)
+{
+    note_boxes_unfocus(ud);
+    return G_SOURCE_REMOVE;
+}
+
+static gboolean box_release(GtkWidget *w, GdkEventButton *ev, App *a)
+{
+    if (a->stepping == w) {
+        a->stepping = NULL;
+        /* Once the box has dealt with the release. */
+        g_idle_add(w == a->fade_spin ? fade_unfocus_idle : notes_unfocus_idle, a);
     }
     return FALSE;
 }
@@ -1537,6 +1635,459 @@ static gboolean fade_edit_key(guint key)
     case GDK_KEY_Up: case GDK_KEY_Down: case GDK_KEY_Page_Up: case GDK_KEY_Page_Down:
     case GDK_KEY_KP_Up: case GDK_KEY_KP_Down: case GDK_KEY_KP_Page_Up: case GDK_KEY_KP_Page_Down:
         return TRUE;
+    }
+    return FALSE;
+}
+
+/* ---------- root note ---------- */
+
+/* The keys shown: whole octaves from a C, five where there is room for them
+ * and four where there is not, which is what it takes to show what the
+ * computer keys reach: an octave below the root and two above. */
+static void key_range(const App *a, int *lo, int *hi)
+{
+    int W = MAX(gtk_widget_get_allocated_width(a->keyboard), 1);
+    int n = CLAMP((int)(W / (7 * KEY_MIN_W)), KEYS_OCTAVES - 1, KEYS_OCTAVES);
+    int first = CLAMP(a->root / 12 - (n - 1) / 2, 0, 11 - n);
+    *lo = first * 12;
+    *hi = MIN(*lo + 12 * n, NOTE_MAX);
+}
+
+/* A key plays when it is one of the keys from the low key to the high key. */
+static gboolean note_plays(const App *a, int note)
+{
+    return note >= a->low && note <= a->high;
+}
+
+/* The computer keys play three octaves, from an octave below the root unless
+ * they are moved up or down by octaves, which they can be for as long as an
+ * octave of them is left on the keys shown. */
+static void set_type_base(App *a, int base)
+{
+    int lo, hi, home = a->root - 12;
+    key_range(a, &lo, &hi);
+    int octaves = (int)floor((base - home) / 12.0 + 0.5);
+    while (octaves > 0 && home + 12 * octaves + 12 > hi) octaves--;
+    while (octaves < 0 && home + 12 * octaves + NOTE_REACH - 12 < lo) octaves++;
+    a->type_base = home + 12 * octaves;
+    note_typing(a->type_base, a->type_key);
+
+    /* What they are said to play is what sounds: the keys between the low
+     * key and the high key. */
+    int first = NOTE_MAX, last = NOTE_MIN;
+    gboolean any = FALSE;
+    for (int n = NOTE_MIN; n <= NOTE_MAX; n++) {
+        if (n < lo || n > hi)
+            a->type_key[n] = 0;
+        if (!a->type_key[n])
+            continue;
+        any = TRUE;
+        if (!note_plays(a, n))
+            continue;
+        first = MIN(first, n);
+        last = MAX(last, n);
+    }
+    char from[8], to[8];
+    note_name(first, from, sizeof from);
+    note_name(last, to, sizeof to);
+    const char *octave = "Page Up, Page Down: octave";
+    char *m = !any ? g_strdup("")
+            : first > last ? g_strdup_printf("These keys are outside the key range\n%s", octave)
+            : first == last ? g_strdup_printf("%c plays %s\n%s",
+                                              g_ascii_toupper(a->type_key[first]), from, octave)
+            : g_strdup_printf("%c to %c play %s to %s\n%s", g_ascii_toupper(a->type_key[first]),
+                              g_ascii_toupper(a->type_key[last]), from, to, octave);
+    gtk_label_set_text(GTK_LABEL(a->keys_note), m);
+    g_free(m);
+    gtk_widget_queue_draw(a->keyboard);
+}
+
+static void set_root(App *a, int root, gboolean by_user)
+{
+    a->root = CLAMP(root, NOTE_MIN, NOTE_MAX);
+    if (by_user && !a->modified) {
+        a->modified = TRUE;
+        update_title(a);
+    }
+    set_type_base(a, a->root - 12);
+}
+
+static void on_root_changed(GtkSpinButton *sb, App *a)
+{
+    int root = gtk_spin_button_get_value_as_int(sb);
+    if (root != a->root)
+        set_root(a, root, a->smp != NULL);
+}
+
+static void on_bound_changed(GtkSpinButton *sb, App *a);
+
+/* The keys from `low` to `high` play, and no others: a key outside them that
+ * is down falls silent, and stays so until it is pressed again. Neither bound
+ * goes past the other. */
+static void set_bounds(App *a, int low, int high, gboolean by_user)
+{
+    a->low = CLAMP(low, NOTE_MIN, NOTE_MAX);
+    a->high = CLAMP(high, a->low, NOTE_MAX);
+    if (by_user && !a->modified) {
+        a->modified = TRUE;
+        update_title(a);
+    }
+    for (int n = NOTE_MIN; n <= NOTE_MAX; n++) {
+        if (!a->held[n] || note_plays(a, n))
+            continue;
+        a->held[n] = 0;
+        audio_lock(a);
+        keys_note_off(&a->keys, n);
+        audio_unlock(a);
+    }
+
+    /* Each box stops where the other is. */
+    GtkSpinButton *lo = GTK_SPIN_BUTTON(a->low_spin), *hi = GTK_SPIN_BUTTON(a->high_spin);
+    g_signal_handlers_block_by_func(lo, on_bound_changed, a);
+    g_signal_handlers_block_by_func(hi, on_bound_changed, a);
+    gtk_spin_button_set_range(lo, NOTE_MIN, NOTE_MAX);
+    gtk_spin_button_set_value(lo, a->low);
+    gtk_spin_button_set_range(lo, NOTE_MIN, a->high);
+    gtk_spin_button_set_range(hi, NOTE_MIN, NOTE_MAX);
+    gtk_spin_button_set_value(hi, a->high);
+    gtk_spin_button_set_range(hi, a->low, NOTE_MAX);
+    g_signal_handlers_unblock_by_func(lo, on_bound_changed, a);
+    g_signal_handlers_unblock_by_func(hi, on_bound_changed, a);
+    set_type_base(a, a->type_base);
+}
+
+static void on_bound_changed(GtkSpinButton *sb, App *a)
+{
+    int low = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(a->low_spin));
+    int high = gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(a->high_spin));
+    if (low != a->low || high != a->high)
+        set_bounds(a, low, high, a->smp != NULL);
+}
+
+/* A box that holds a note shows it by name, and takes one typed by name. */
+static gboolean note_box_output(GtkSpinButton *sb, App *a)
+{
+    char name[8];
+    note_name(gtk_spin_button_get_value_as_int(sb), name, sizeof name);
+    if (strcmp(name, gtk_entry_get_text(GTK_ENTRY(sb))))
+        gtk_entry_set_text(GTK_ENTRY(sb), name);
+    return TRUE;
+}
+
+/* A note typed without its octave is the one nearest to the note in the box.
+ * One that the box cannot go to, as the low key cannot go above the high
+ * key, is taken as the nearest it can. */
+static gint note_box_input(GtkSpinButton *sb, gdouble *value, App *a)
+{
+    int note;
+    double lo, hi;
+    if (!note_parse(gtk_entry_get_text(GTK_ENTRY(sb)), gtk_spin_button_get_value_as_int(sb), &note))
+        return GTK_INPUT_ERROR;
+    gtk_spin_button_get_range(sb, &lo, &hi);
+    *value = CLAMP(note, lo, hi);
+    return TRUE;
+}
+
+/* Ends typing in a box that holds a note, taking what was typed if it is a
+ * note, and otherwise putting back the note there was. */
+static void note_box_done(App *a, gboolean keep)
+{
+    GtkWidget *box = note_box_typing(a);
+    if (!box)
+        return;
+    if (keep) {
+        gtk_spin_button_update(GTK_SPIN_BUTTON(box));
+    } else {
+        char name[8];
+        note_name(gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(box)), name, sizeof name);
+        gtk_entry_set_text(GTK_ENTRY(box), name);
+    }
+    box_unfocus(a, box);
+}
+
+static gboolean note_box_scroll(GtkWidget *w, GdkEventScroll *ev, App *a)
+{
+    double dx, dy;
+    if (box_typing(a, w))
+        return FALSE;
+    scroll_deltas(ev, &dx, &dy);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(w),
+                              gtk_spin_button_get_value_as_int(GTK_SPIN_BUTTON(w)) -
+                                  (dy > 0 ? 1 : dy < 0 ? -1 : 0));
+    return TRUE;
+}
+
+/* Ends typing in either box, as a click elsewhere does. */
+static void boxes_done(App *a)
+{
+    fade_done(a, TRUE);
+    note_box_done(a, TRUE);
+}
+
+/* ---------- the keyboard ---------- */
+
+/* How many white keys lie below a key, counted from the lowest C. */
+static int white_index(int note)
+{
+    static const int below[12] = {0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6};
+    return note / 12 * 7 + below[note % 12];
+}
+
+/* Where a key is drawn in the keyboard. FALSE for a key that is not shown. */
+static gboolean key_rect(const App *a, int note, double r[4])
+{
+    int lo, hi;
+    key_range(a, &lo, &hi);
+    if (note < lo || note > hi)
+        return FALSE;
+    double W = gtk_widget_get_allocated_width(a->keyboard);
+    double H = gtk_widget_get_allocated_height(a->keyboard) - KEYS_STRIP;
+    double ww = W / (white_index(hi) - white_index(lo) + 1);
+    int wi = white_index(note) - white_index(lo);
+    if (note_is_black(note)) {
+        r[2] = floor(ww * 0.62);
+        r[0] = floor((wi + 1) * ww - r[2] / 2);
+        r[3] = floor(H * 0.6);
+    } else {
+        r[0] = floor(wi * ww);
+        r[2] = floor((wi + 1) * ww) - r[0];
+        r[3] = H;
+    }
+    r[1] = KEYS_STRIP;
+    return TRUE;
+}
+
+/* The key at a place in the keyboard, or -1: the black keys lie over the
+ * white ones. */
+static int key_at(const App *a, double x, double y)
+{
+    int lo, hi, found = -1;
+    key_range(a, &lo, &hi);
+    for (int note = lo; note <= hi; note++) {
+        double r[4];
+        key_rect(a, note, r);
+        if (x < r[0] || x >= r[0] + r[2] || y < r[1] || y >= r[1] + r[3])
+            continue;
+        if (note_is_black(note))
+            return note;
+        found = note;
+    }
+    return found;
+}
+
+/* The computer key that plays a key, as a letter to show on it, or 0. */
+static char key_hint(const App *a, int note)
+{
+    return note >= NOTE_MIN && note <= NOTE_MAX ? g_ascii_toupper(a->type_key[note]) : 0;
+}
+
+/* Presses a key: the note sounds from its attack at the pitch of that key,
+ * and holds in its loop for as long as anything holds the key down. A key
+ * that is down already is not struck again. */
+static void note_press(App *a, int note, int by)
+{
+    int lo, hi;
+    key_range(a, &lo, &hi);
+    if (!a->smp || note < lo || note > hi || !note_plays(a, note))
+        return;
+    gboolean was = a->held[note] != 0;
+    a->held[note] |= (guint8)by;
+    if (was)
+        return;
+    audio_lock(a);
+    keys_note_on(&a->keys, &a->eng, note, note_ratio(note, a->root));
+    audio_unlock(a);
+    ensure_tick(a);
+    gtk_widget_queue_draw(a->keyboard);
+}
+
+static void note_lift(App *a, int note, int by)
+{
+    if (note < NOTE_MIN || note > NOTE_MAX || !(a->held[note] & by))
+        return;
+    a->held[note] &= (guint8)~by;
+    if (a->held[note])
+        return;
+    audio_lock(a);
+    keys_note_off(&a->keys, note);
+    audio_unlock(a);
+    gtk_widget_queue_draw(a->keyboard);
+}
+
+/* A computer key goes down: it presses the key it plays, once, however long
+ * it is held and repeats. */
+static void typed_press(App *a, guint code, int note)
+{
+    for (int i = 0; i < a->typed_n; i++)
+        if (a->typed[i].code == code)
+            return;
+    if (a->typed_n == TYPED_MAX)
+        return;
+    a->typed[a->typed_n].code = code;
+    a->typed[a->typed_n].note = note;
+    a->typed_n++;
+    note_press(a, note, HELD_TYPED);
+}
+
+/* It comes up: the key it pressed is let go, unless another computer key
+ * has come to hold the same one down. */
+static gboolean typed_lift(App *a, guint code)
+{
+    for (int i = 0; i < a->typed_n; i++) {
+        if (a->typed[i].code != code)
+            continue;
+        int note = a->typed[i].note;
+        a->typed[i] = a->typed[--a->typed_n];
+        gboolean still = FALSE;
+        for (int j = 0; j < a->typed_n; j++)
+            still = still || a->typed[j].note == note;
+        if (!still)
+            note_lift(a, note, HELD_TYPED);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void typed_lift_all(App *a)
+{
+    while (a->typed_n)
+        typed_lift(a, a->typed[0].code);
+}
+
+static void mouse_key(App *a, int note)
+{
+    if (note == a->mouse_note)
+        return;
+    note_lift(a, a->mouse_note, HELD_MOUSE);
+    a->mouse_note = note;
+    note_press(a, note, HELD_MOUSE);
+}
+
+static gboolean keys_press(GtkWidget *w, GdkEventButton *ev, App *a)
+{
+    if (!a->smp || ev->button != 1 || ev->type != GDK_BUTTON_PRESS)
+        return FALSE;
+    boxes_done(a);
+    a->mouse_down = TRUE;
+    mouse_key(a, key_at(a, ev->x, ev->y));
+    return TRUE;
+}
+
+/* Sliding over the keys with the button down plays each in turn. */
+static gboolean keys_motion(GtkWidget *w, GdkEventMotion *ev, App *a)
+{
+    if (a->mouse_down)
+        mouse_key(a, key_at(a, ev->x, ev->y));
+    return TRUE;
+}
+
+static gboolean keys_release(GtkWidget *w, GdkEventButton *ev, App *a)
+{
+    if (ev->button == 1) {
+        a->mouse_down = FALSE;
+        mouse_key(a, -1);
+    }
+    return TRUE;
+}
+
+static void on_keys_resize(GtkWidget *w, GdkRectangle *r, App *a)
+{
+    set_type_base(a, a->type_base);
+}
+
+static void key_label(GtkWidget *w, cairo_t *cr, const char *str, double cx, double bottom,
+                      double scale, gboolean bold)
+{
+    draw_text(w, cr, str, cx, bottom, 0.5, 1, scale, bold);
+}
+
+static gboolean keys_draw(GtkWidget *w, cairo_t *cr, App *a)
+{
+    int W = gtk_widget_get_allocated_width(w);
+    set_color(cr, C_BG, 1);
+    cairo_paint(cr);
+    if (!a->smp)
+        return FALSE;
+
+    int lo, hi;
+    key_range(a, &lo, &hi);
+    for (int black = 0; black <= 1; black++) {
+        for (int note = lo; note <= hi; note++) {
+            double r[4];
+            if (note_is_black(note) != black || !key_rect(a, note, r))
+                continue;
+            gboolean down = a->held[note] != 0, root = note == a->root;
+            gboolean plays = note_plays(a, note);
+            double x = r[0], y = r[1], kw = r[2], kh = r[3], cx = x + kw / 2;
+
+            /* The key: lit while it is down, and tinted where the root is.
+             * One that does not play is dimmed, the root as well. */
+            Color base = black ? C_KEY_BLACK : C_KEY;
+            set_color(cr, base, 1);
+            cairo_rectangle(cr, x, y, kw, kh);
+            cairo_fill(cr);
+            if (root || down) {
+                set_color(cr, down ? C_PLAY : C_ROOT, down ? (black ? 0.8 : 1) : black ? 0.45 : 0.75);
+                cairo_rectangle(cr, x, y, kw, kh);
+                cairo_fill(cr);
+            }
+            if (!plays) {
+                set_color(cr, black ? C_KEY_DIM_BLACK : C_BG, black ? 1 : KEY_DIM);
+                cairo_rectangle(cr, x, y, kw, kh);
+                cairo_fill(cr);
+            }
+            set_color(cr, C_BG, 1);
+            cairo_set_line_width(cr, 1);
+            cairo_rectangle(cr, x + 0.5, y - 0.5, kw - (black ? 1 : 0), kh);
+            cairo_stroke(cr);
+
+            /* Its name, and above that the computer key that plays it. */
+            char name[8], hint[2] = {key_hint(a, note), 0};
+            note_name(note, name, sizeof name);
+            gboolean dark = plays && (!black || down);
+            double ink = plays ? 1 : 0.5;
+            set_color(cr, dark ? C_KEY_INK : C_TEXT_HI, ink);
+            double text_top;
+            if (black) {
+                /* Too narrow for the name in one line: the octave goes under. */
+                char *oct = name + strcspn(name, "-0123456789"), pc[4];
+                g_strlcpy(pc, name, MIN(sizeof pc, (size_t)(oct - name) + 1));
+                key_label(w, cr, oct, cx, y + kh - 3, 0.68, root);
+                key_label(w, cr, pc, cx, y + kh - 14, 0.68, root);
+                text_top = y + kh - 28;
+            } else {
+                key_label(w, cr, name, cx, y + kh - 4, 0.78, root);
+                text_top = y + kh - 20;
+            }
+            if (hint[0]) {
+                set_color(cr, dark ? C_KEY_INK : C_TEXT_HI, 0.16 * ink);
+                cairo_rectangle(cr, floor(cx) - 7.5, text_top - 15.5, 15, 15);
+                cairo_fill(cr);
+                set_color(cr, dark ? C_KEY_INK : C_TEXT_HI, 0.85 * ink);
+                key_label(w, cr, hint, floor(cx), text_top - 1, 0.72, TRUE);
+            }
+        }
+    }
+
+    /* Above the keys, the root is pointed out by name. */
+    double r[4];
+    if (key_rect(a, a->root, r)) {
+        char name[8], text[64];
+        note_name(a->root, name, sizeof name);
+        g_snprintf(text, sizeof text,
+                   note_plays(a, a->root) ? "Root %s plays the note as recorded"
+                                          : "Root %s is outside the key range, and silent",
+                   name);
+        double cx = floor(r[0] + r[2] / 2) + 0.5, tw = text_width(w, text, 0.85, FALSE);
+        set_color(cr, C_ROOT, 1);
+        cairo_move_to(cr, cx - 5, KEYS_STRIP - 10);
+        cairo_line_to(cr, cx + 5, KEYS_STRIP - 10);
+        cairo_line_to(cr, cx, KEYS_STRIP - 2);
+        cairo_close_path(cr);
+        cairo_fill(cr);
+        gboolean right = cx + 10 + tw < W;
+        draw_text(w, cr, text, right ? cx + 10 : cx - 10, KEYS_STRIP / 2.0 - 1, right ? 0 : 1, 0.5,
+                  0.85, FALSE);
     }
     return FALSE;
 }
@@ -1623,7 +2174,7 @@ static gboolean wave_press(GtkWidget *w, GdkEventButton *ev, App *a)
 {
     if (!a->smp || ev->button != 1 || ev->type != GDK_BUTTON_PRESS)
         return FALSE;
-    fade_done(a, TRUE);
+    boxes_done(a);
     int which = hit_marker(a, ev->x, ev->y);
     a->pointer_x = ev->x;
     if (which == MARK_LOOP) {
@@ -1708,7 +2259,7 @@ static gboolean overview_press(GtkWidget *w, GdkEventButton *ev, App *a)
 {
     if (!a->smp || ev->button != 1)
         return FALSE;
-    fade_done(a, TRUE);
+    boxes_done(a);
     a->panning = TRUE;
     overview_goto(a, ev->x);
     return TRUE;
@@ -1797,10 +2348,16 @@ static gboolean save_as(App *a)
     if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(fc)) == GTK_RESPONSE_ACCEPT) {
         char *path = gtk_file_chooser_get_filename(ch);
         char *err = NULL;
-        if (path && sample_save(a->smp, path, a->loop_s, a->loop_e, &err)) {
+        if (path && sample_save(a->smp, path, a->loop_s, a->loop_e, a->root, a->low, a->high,
+                                &err)) {
             free(a->smp->path);
             a->smp->path = strdup(path);
             a->smp->has_loop = true;
+            a->smp->has_root = true;
+            a->smp->root_note = a->root;
+            a->smp->has_keys = a->smp->has_keys || a->low > NOTE_MIN || a->high < NOTE_MAX;
+            a->smp->key_low = a->low;
+            a->smp->key_high = a->high;
             a->modified = FALSE;
             update_title(a);
             saved = TRUE;
@@ -1814,7 +2371,8 @@ static gboolean save_as(App *a)
     return saved;
 }
 
-/* TRUE when it is fine to drop the current loop points. */
+/* TRUE when it is fine to drop the current loop points, root note and key
+ * range. */
 static gboolean confirm_discard(App *a)
 {
     if (!a->smp || !a->modified)
@@ -1824,7 +2382,9 @@ static gboolean confirm_discard(App *a)
                                           GTK_MESSAGE_QUESTION, GTK_BUTTONS_NONE,
                                           "Save the loop you set for \u201c%s\u201d?", base);
     gtk_message_dialog_format_secondary_text(
-        GTK_MESSAGE_DIALOG(d), "The loop start and end are lost unless you save them.");
+        GTK_MESSAGE_DIALOG(d),
+        "The loop start and end, the root note and the key range are lost unless you save "
+        "them.");
     gtk_dialog_add_buttons(GTK_DIALOG(d), "_Discard", GTK_RESPONSE_REJECT, "_Cancel",
                            GTK_RESPONSE_CANCEL, "_Save As\u2026", GTK_RESPONSE_ACCEPT, NULL);
     gtk_dialog_set_default_response(GTK_DIALOG(d), GTK_RESPONSE_ACCEPT);
@@ -1853,6 +2413,10 @@ static void open_path(App *a, const char *path)
     }
 
     audio_close(a);
+    typed_lift_all(a);
+    a->mouse_down = FALSE;
+    a->mouse_note = a->key_note = -1;
+    memset(a->held, 0, sizeof a->held);
     sample_free(a->smp);
     drop_masks(a);
     hide_nudge_readout(a);
@@ -1874,7 +2438,17 @@ static void open_path(App *a, const char *path)
     engine_set_loop(&a->eng, a->loop_s, a->loop_e);
     engine_set_loop_on(&a->eng, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn)));
     engine_set_fade(&a->eng, fade_want(a));
+    keys_init(&a->keys, s->rate);
     a->play_fade = 0;
+
+    /* The key the file says the note was recorded at; or the key nearest to
+     * the pitch the note is heard to have, so that the keys play the notes
+     * they are named for; or middle C. */
+    int root = s->has_root ? s->root_note : note_nearest(sample_pitch(s));
+    set_root(a, root < 0 ? ROOT_DEFAULT : root, FALSE);
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(a->root_spin), a->root);
+    /* The keys the file says it is played on, or all of them. */
+    set_bounds(a, s->has_keys ? s->key_low : NOTE_MIN, s->has_keys ? s->key_high : NOTE_MAX, FALSE);
     audio_open(a);
     gtk_label_set_text(GTK_LABEL(a->audio_label), a->audio_note ? a->audio_note : "");
     gtk_widget_set_tooltip_text(a->audio_label, a->audio_note);
@@ -1936,6 +2510,7 @@ static void on_loop_toggled(GtkToggleButton *b, App *a)
 {
     audio_lock(a);
     engine_set_loop_on(&a->eng, gtk_toggle_button_get_active(b));
+    keys_set_loop_on(&a->keys, gtk_toggle_button_get_active(b));
     audio_unlock(a);
 }
 
@@ -1944,6 +2519,15 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, App *a)
     gboolean ctrl = (ev->state & GDK_CONTROL_MASK) != 0;
     gboolean shift = (ev->state & GDK_SHIFT_MASK) != 0;
     guint key = gdk_keyval_to_lower(ev->keyval);
+
+    /* A playing key that is down goes on repeating whatever is pressed with
+     * it. It is holding its note, and is nothing else meanwhile: with Ctrl
+     * come to join it, for a marker nudged to a zero crossing, it must not
+     * turn into the editor's key of that letter, which for L would turn
+     * looping off under the note it holds. */
+    for (int i = 0; i < a->typed_n; i++)
+        if (a->typed[i].code == ev->hardware_keycode)
+            return TRUE;
 
     if (ctrl && key == GDK_KEY_o) {
         open_dialog(a);
@@ -1959,6 +2543,34 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, App *a)
         save_as(a);
         return TRUE;
     }
+    /* The letters and signs are the playing keys, so what else they do in
+     * the editor they do with Ctrl. Not with Shift: that is held to place a
+     * marker freely, while the keys are played. */
+    if (ctrl && !(ev->state & GDK_MOD1_MASK)) {
+        switch (key) {
+        case GDK_KEY_l:
+            gtk_toggle_button_set_active(
+                GTK_TOGGLE_BUTTON(a->loop_btn),
+                !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn)));
+            return TRUE;
+        case GDK_KEY_f:
+            view_fit(a);
+            return TRUE;
+        case GDK_KEY_z:
+            view_zoom_loop(a);
+            return TRUE;
+        case GDK_KEY_plus:
+        case GDK_KEY_equal:
+        case GDK_KEY_KP_Add:
+            on_zoom_in(NULL, a);
+            return TRUE;
+        case GDK_KEY_minus:
+        case GDK_KEY_underscore:
+        case GDK_KEY_KP_Subtract:
+            on_zoom_out(NULL, a);
+            return TRUE;
+        }
+    }
     gboolean arrow = key == GDK_KEY_Left || key == GDK_KEY_Right;
     if ((ctrl && !arrow) || (ev->state & GDK_MOD1_MASK))
         return FALSE;
@@ -1971,6 +2583,33 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, App *a)
         }
         if (fade_edit_key(ev->keyval))
             return FALSE;
+    }
+    if (note_box_typing(a)) {
+        /* Everything else that is typed there is the name of a note. */
+        if (key == GDK_KEY_Return || key == GDK_KEY_KP_Enter || key == GDK_KEY_Tab ||
+            key == GDK_KEY_ISO_Left_Tab || key == GDK_KEY_Escape) {
+            note_box_done(a, key != GDK_KEY_Escape);
+            return TRUE;
+        }
+        return FALSE;
+    }
+
+    /* The playing keys. A key that is held down repeats; the note it began
+     * goes on, and is not struck again. They are told by what the key gives
+     * with nothing held, so that they play the same with Shift down. */
+    guint plain = 0;
+    gdk_keymap_translate_keyboard_state(gdk_keymap_get_for_display(gtk_widget_get_display(w)),
+                                        ev->hardware_keycode, 0, ev->group, &plain, NULL, NULL,
+                                        NULL);
+    plain = gdk_keyval_to_lower(plain);
+    if (plain && plain < 128 && strchr(TYPED_KEYS, (int)plain)) {
+        for (int n = NOTE_MIN; n <= NOTE_MAX; n++) {
+            if (a->type_key[n] == (char)plain) {
+                typed_press(a, ev->hardware_keycode, n);
+                break;
+            }
+        }
+        return TRUE;
     }
 
     switch (key) {
@@ -2011,22 +2650,14 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, App *a)
     case GDK_KEY_Home:
         set_cursor_pos(a, 0);
         return TRUE;
-    case GDK_KEY_l:
-        gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->loop_btn),
-                                     !gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn)));
+    case GDK_KEY_Page_Up:
+    case GDK_KEY_Page_Down:
+        /* The playing keys go up or down an octave; what is held holds. */
+        set_type_base(a, a->type_base + (key == GDK_KEY_Page_Up ? 12 : -12));
         return TRUE;
-    case GDK_KEY_f:
-        view_fit(a);
-        return TRUE;
-    case GDK_KEY_z:
-        view_zoom_loop(a);
-        return TRUE;
-    case GDK_KEY_plus:
-    case GDK_KEY_equal:
     case GDK_KEY_KP_Add:
         on_zoom_in(NULL, a);
         return TRUE;
-    case GDK_KEY_minus:
     case GDK_KEY_KP_Subtract:
         on_zoom_out(NULL, a);
         return TRUE;
@@ -2040,6 +2671,14 @@ static gboolean on_key_release(GtkWidget *w, GdkEventKey *ev, App *a)
         a->shift = FALSE;
         drag_update(a);
     }
+    return typed_lift(a, ev->hardware_keycode);
+}
+
+/* A key that is down when the window loses the keyboard is never seen to
+ * come up. */
+static gboolean on_focus_out(GtkWidget *w, GdkEventFocus *ev, App *a)
+{
+    typed_lift_all(a);
     return FALSE;
 }
 
@@ -2092,11 +2731,12 @@ static GtkWidget *canvas(App *a, int height, GCallback draw)
 static void build_ui(App *a)
 {
     a->win = gtk_window_new(GTK_WINDOW_TOPLEVEL);
-    gtk_window_set_default_size(GTK_WINDOW(a->win), 1180, 640);
+    gtk_window_set_default_size(GTK_WINDOW(a->win), 1180, 640 + KEYBOARD_H);
     g_signal_connect(a->win, "delete-event", G_CALLBACK(on_delete), a);
     g_signal_connect(a->win, "destroy", G_CALLBACK(on_destroy), a);
     g_signal_connect(a->win, "key-press-event", G_CALLBACK(on_key), a);
     g_signal_connect(a->win, "key-release-event", G_CALLBACK(on_key_release), a);
+    g_signal_connect(a->win, "focus-out-event", G_CALLBACK(on_focus_out), a);
     gtk_drag_dest_set(a->win, GTK_DEST_DEFAULT_ALL, NULL, 0, GDK_ACTION_COPY);
     gtk_drag_dest_add_uri_targets(a->win);
     g_signal_connect(a->win, "drag-data-received", G_CALLBACK(on_drop), a);
@@ -2150,7 +2790,7 @@ static void build_ui(App *a)
     gtk_toggle_button_set_active(GTK_TOGGLE_BUTTON(a->loop_btn), TRUE);
     gtk_widget_set_tooltip_text(a->loop_btn,
                                 "Keep repeating between the loop markers. Turn off to let the "
-                                "note play out to its end (L)");
+                                "note play out to its end (Ctrl+L)");
     gtk_widget_set_can_focus(a->loop_btn, FALSE);
     g_signal_connect(a->loop_btn, "toggled", G_CALLBACK(on_loop_toggled), a);
     gtk_box_pack_start(GTK_BOX(bar), a->loop_btn, FALSE, FALSE, 0);
@@ -2178,12 +2818,13 @@ static void build_ui(App *a)
     gtk_widget_set_no_show_all(a->audio_label, TRUE);
     gtk_box_pack_start(GTK_BOX(bar), a->audio_label, TRUE, TRUE, 0);
 
-    a->zoom_loop_btn = tool_button(NULL, "Zoom to Loop", "Show the loop (Z)",
+    a->zoom_loop_btn = tool_button(NULL, "Zoom to Loop", "Show the loop (Ctrl+Z)",
                                    G_CALLBACK(on_zoom_loop), a);
-    a->fit_btn = tool_button(NULL, "Show All", "Show the whole note (F)", G_CALLBACK(on_fit), a);
-    a->zoom_in_btn = tool_button("zoom-in-symbolic", NULL, "Zoom in (+ or scroll up)",
+    a->fit_btn = tool_button(NULL, "Show All", "Show the whole note (Ctrl+F)",
+                             G_CALLBACK(on_fit), a);
+    a->zoom_in_btn = tool_button("zoom-in-symbolic", NULL, "Zoom in (Ctrl and +, or scroll up)",
                                  G_CALLBACK(on_zoom_in), a);
-    a->zoom_out_btn = tool_button("zoom-out-symbolic", NULL, "Zoom out (- or scroll down)",
+    a->zoom_out_btn = tool_button("zoom-out-symbolic", NULL, "Zoom out (Ctrl and -, or scroll down)",
                                   G_CALLBACK(on_zoom_out), a);
     gtk_box_pack_end(GTK_BOX(bar), a->zoom_loop_btn, FALSE, FALSE, 0);
     gtk_box_pack_end(GTK_BOX(bar), a->fit_btn, FALSE, FALSE, 0);
@@ -2232,8 +2873,8 @@ static void build_ui(App *a)
                                 "than the loop, nor than the note before the loop start. It is "
                                 "part of playback here and is not written to saved files");
     g_signal_connect(a->fade_spin, "value-changed", G_CALLBACK(on_fade_changed), a);
-    g_signal_connect(a->fade_spin, "button-press-event", G_CALLBACK(fade_press), a);
-    g_signal_connect(a->fade_spin, "button-release-event", G_CALLBACK(fade_release), a);
+    g_signal_connect(a->fade_spin, "button-press-event", G_CALLBACK(box_press), a);
+    g_signal_connect(a->fade_spin, "button-release-event", G_CALLBACK(box_release), a);
     g_signal_connect(a->fade_spin, "scroll-event", G_CALLBACK(fade_scroll), a);
     /* Takes the room left over, so that it never squeezes the loop figures
      * or moves the fade box when it appears. */
@@ -2278,6 +2919,94 @@ static void build_ui(App *a)
                                 "means the two ends of the loop are not the same wave.");
     g_signal_connect(a->seam, "scroll-event", G_CALLBACK(seam_scroll), a);
     gtk_box_pack_start(GTK_BOX(root), a->seam, FALSE, FALSE, 0);
+
+    /* The keyboard along the bottom, with the root note and the keys that
+     * play set beside it. */
+    a->keys_box = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 0);
+    GtkWidget *side = gtk_grid_new();
+    gtk_grid_set_column_spacing(GTK_GRID(side), 8);
+    gtk_grid_set_row_spacing(GTK_GRID(side), 3);
+    g_object_set(side, "margin", 8, "margin-top", 6, "margin-bottom", 6, NULL);
+    gtk_widget_set_valign(side, GTK_ALIGN_CENTER);
+    const char *root_tip =
+        "The key that plays the note as it was recorded. Every other key plays it higher or "
+        "lower by as many semitones as it is from this one, the loop and its fade with it. "
+        "Use \u2212 and +, scroll, or click the note and type one, such as G3, F#2 or Bb4, "
+        "then Enter. A newly opened note has the root its file names, or else the key "
+        "nearest to the pitch it is heard to have. The root is saved with the loop, where "
+        "samplers read it";
+    const char *low_tip =
+        "The lowest key that plays. The keys below it are dimmed and silent, to the mouse and "
+        "to the computer keyboard. Use \u2212 and +, scroll, or click the note and type one, "
+        "then Enter; it goes no higher than the high key. The low and high keys are saved "
+        "with the loop, where samplers read them";
+    const char *high_tip =
+        "The highest key that plays. The keys above it are dimmed and silent, to the mouse "
+        "and to the computer keyboard. Use \u2212 and +, scroll, or click the note and type "
+        "one, then Enter; it goes no lower than the low key. The low and high keys are saved "
+        "with the loop, where samplers read them";
+    struct {
+        const char *title, *tip;
+        GtkWidget **spin;
+        int value;
+        GCallback changed;
+    } boxes[] = {
+        {"<span foreground='#8fd3ff'><b>Root note</b></span>", root_tip, &a->root_spin, a->root,
+         G_CALLBACK(on_root_changed)},
+        {"<b>Low key</b>", low_tip, &a->low_spin, a->low, G_CALLBACK(on_bound_changed)},
+        {"<b>High key</b>", high_tip, &a->high_spin, a->high, G_CALLBACK(on_bound_changed)},
+    };
+    for (int i = 0; i < (int)G_N_ELEMENTS(boxes); i++) {
+        GtkWidget *title = gtk_label_new(NULL);
+        gtk_label_set_markup(GTK_LABEL(title), boxes[i].title);
+        gtk_label_set_xalign(GTK_LABEL(title), 0.0);
+        GtkWidget *spin = gtk_spin_button_new_with_range(NOTE_MIN, NOTE_MAX, 1);
+        gtk_spin_button_set_increments(GTK_SPIN_BUTTON(spin), 1, 12);
+        gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(spin), FALSE); /* it holds a note's name */
+        gtk_spin_button_set_update_policy(GTK_SPIN_BUTTON(spin), GTK_UPDATE_IF_VALID);
+        gtk_entry_set_width_chars(GTK_ENTRY(spin), 4);
+        g_signal_connect(spin, "output", G_CALLBACK(note_box_output), a);
+        g_signal_connect(spin, "input", G_CALLBACK(note_box_input), a);
+        gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), boxes[i].value);
+        g_signal_connect(spin, "value-changed", boxes[i].changed, a);
+        g_signal_connect(spin, "button-press-event", G_CALLBACK(box_press), a);
+        g_signal_connect(spin, "button-release-event", G_CALLBACK(box_release), a);
+        g_signal_connect(spin, "scroll-event", G_CALLBACK(note_box_scroll), a);
+        gtk_widget_set_tooltip_text(title, boxes[i].tip);
+        gtk_widget_set_tooltip_text(spin, boxes[i].tip);
+        gtk_grid_attach(GTK_GRID(side), title, 0, i, 1, 1);
+        gtk_grid_attach(GTK_GRID(side), spin, 1, i, 1, 1);
+        *boxes[i].spin = spin;
+    }
+    a->keys_note = gtk_label_new("");
+    gtk_label_set_xalign(GTK_LABEL(a->keys_note), 0.0);
+    small = pango_attr_list_new();
+    pango_attr_list_insert(small, pango_attr_scale_new(0.85));
+    gtk_label_set_attributes(GTK_LABEL(a->keys_note), small);
+    pango_attr_list_unref(small);
+    gtk_style_context_add_class(gtk_widget_get_style_context(a->keys_note), "dim-label");
+    gtk_widget_set_tooltip_text(a->keys_note,
+                                "Press a key with the mouse, or with the computer keyboard, "
+                                "which reaches from an octave below the root to two octaves "
+                                "above it: the row from Z and then the row from Q play the "
+                                "white keys, and the row above each plays the black keys "
+                                "between them. The root is on the comma, or on K when it is a "
+                                "black key. What is shown on a key is the computer key that "
+                                "plays it. Page Up and Page Down move them an octave. The note "
+                                "sounds from its attack and holds in its loop for as long as "
+                                "the key is down, with Shift held or not. Ctrl+Z, Ctrl+F and "
+                                "Ctrl+L zoom to the loop, show the whole note and turn looping "
+                                "on or off");
+    gtk_grid_attach(GTK_GRID(side), a->keys_note, 0, G_N_ELEMENTS(boxes), 2, 1);
+    gtk_box_pack_start(GTK_BOX(a->keys_box), side, FALSE, FALSE, 0);
+
+    a->keyboard = canvas(a, KEYBOARD_H, G_CALLBACK(keys_draw));
+    g_signal_connect(a->keyboard, "button-press-event", G_CALLBACK(keys_press), a);
+    g_signal_connect(a->keyboard, "button-release-event", G_CALLBACK(keys_release), a);
+    g_signal_connect(a->keyboard, "motion-notify-event", G_CALLBACK(keys_motion), a);
+    g_signal_connect(a->keyboard, "size-allocate", G_CALLBACK(on_keys_resize), a);
+    gtk_box_pack_start(GTK_BOX(a->keys_box), a->keyboard, TRUE, TRUE, 0);
+    gtk_box_pack_start(GTK_BOX(root), a->keys_box, FALSE, FALSE, 0);
 }
 
 /* Optional snapshot of the editor state for automated tests. */
@@ -2286,8 +3015,9 @@ static gboolean write_state(gpointer ud)
     App *a = ud;
     int wx = 0, wy = 0;
     gtk_widget_translate_coordinates(a->wave, a->win, 0, 0, &wx, &wy);
-    int64_t pos = 0, wrap_at = 0, blend = 0, blend_into = 0;
+    int64_t pos = 0, wrap_at = 0, blend = 0, blend_into = 0, note_pos = 0;
     gboolean playing = FALSE;
+    int voices = 0, key_note = -1;
     audio_lock(a);
     if (a->smp) {
         pos = a->eng.pos;
@@ -2296,8 +3026,50 @@ static gboolean write_state(gpointer ud)
         read_pass(a);
         blend = a->play_fade;
         blend_into = a->play_into;
+        const Voice *key = keys_newest(&a->keys);
+        voices = keys_sounding(&a->keys);
+        key_note = key ? key->note : -1;
+        note_pos = key ? key->eng.pos : 0;
     }
     audio_unlock(a);
+
+    /* The keyboard: each key with its name, where it is in the window, and
+     * the computer key shown on it. */
+    GtkAllocation kb, rb, lb, hb;
+    gtk_widget_get_allocation(a->keyboard, &kb);
+    gtk_widget_translate_coordinates(a->keyboard, a->win, 0, 0, &kb.x, &kb.y);
+    gtk_widget_get_allocation(a->root_spin, &rb);
+    gtk_widget_translate_coordinates(a->root_spin, a->win, 0, 0, &rb.x, &rb.y);
+    gtk_widget_get_allocation(a->low_spin, &lb);
+    gtk_widget_translate_coordinates(a->low_spin, a->win, 0, 0, &lb.x, &lb.y);
+    gtk_widget_get_allocation(a->high_spin, &hb);
+    gtk_widget_translate_coordinates(a->high_spin, a->win, 0, 0, &hb.x, &hb.y);
+    GString *keys = g_string_new("["), *held = g_string_new("["), *dim = g_string_new("[");
+    int key_lo = 0, key_hi = -1;
+    if (a->smp)
+        key_range(a, &key_lo, &key_hi);
+    for (int n = key_lo; n <= key_hi; n++) {
+        double r[4];
+        char name[8], hint = key_hint(a, n);
+        key_rect(a, n, r);
+        note_name(n, name, sizeof name);
+        g_string_append_printf(keys, "%s[%d, \"%s\", %d, %d, %d, %d, \"%.1s\"]",
+                               n > key_lo ? ", " : "", n, name, kb.x + (int)r[0], kb.y + (int)r[1],
+                               (int)r[2], (int)r[3], &hint);
+        if (a->held[n])
+            g_string_append_printf(held, "%s%d", held->len > 1 ? ", " : "", n);
+        if (!note_plays(a, n))
+            g_string_append_printf(dim, "%s%d", dim->len > 1 ? ", " : "", n);
+    }
+    g_string_append(keys, "]");
+    g_string_append(held, "]");
+    g_string_append(dim, "]");
+    char root_name[8], low_name[8], high_name[8], keys_note[96];
+    note_name(a->root, root_name, sizeof root_name);
+    note_name(a->low, low_name, sizeof low_name);
+    note_name(a->high, high_name, sizeof high_name);
+    g_strlcpy(keys_note, gtk_label_get_text(GTK_LABEL(a->keys_note)), sizeof keys_note);
+    g_strdelimit(keys_note, "\n", ' ');
     GtkAllocation fb;
     gtk_widget_get_allocation(a->fade_spin, &fb);
     gtk_widget_translate_coordinates(a->fade_spin, a->win, 0, 0, &fb.x, &fb.y);
@@ -2342,7 +3114,15 @@ static gboolean write_state(gpointer ud)
         "\"blend\": [%" G_GINT64_FORMAT ", %" G_GINT64_FORMAT "], "
         "\"fade_box\": [%d, %d, %d, %d], \"fade_typing\": %s, "
         "\"view_start\": %s, \"spp\": %s, "
-        "\"wave\": [%d, %d, %d, %d], \"audio\": \"%s\"}\n",
+        "\"wave\": [%d, %d, %d, %d], \"audio\": \"%s\", "
+        "\"root\": %d, \"root_name\": \"%s\", \"root_box\": [%d, %d, %d, %d], "
+        "\"root_typing\": %s, \"type_base\": %d, \"keyboard\": [%d, %d, %d, %d], "
+        "\"low\": %d, \"low_name\": \"%s\", \"low_box\": [%d, %d, %d, %d], "
+        "\"low_typing\": %s, "
+        "\"high\": %d, \"high_name\": \"%s\", \"high_box\": [%d, %d, %d, %d], "
+        "\"high_typing\": %s, \"dim\": %s, \"keys_note\": \"%s\", "
+        "\"keys\": %s, \"held\": %s, \"voices\": %d, \"note\": %d, "
+        "\"note_pos\": %" G_GINT64_FORMAT ", \"shown_note\": %d, \"status\": \"%s\"}\n",
         a->smp ? "true" : "false", a->smp ? a->smp->frames : 0, a->smp ? a->smp->rate : 0,
         a->loop_s, a->loop_e, playing ? "true" : "false", pos, wrap_at, a->cursor,
         a->modified ? "true" : "false",
@@ -2353,7 +3133,19 @@ static gboolean write_state(gpointer ud)
         fm, a->smp ? fade_frames(a) : 0, a->smp ? a->fade_lag : 0, fl, note, blend, blend_into,
         fb.x, fb.y, fb.width, fb.height, fade_typing(a) ? "true" : "false",
         vs, sp, wx, wy, wave_w(a), wave_h(a),
-        SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "");
+        SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "",
+        a->root, root_name, rb.x, rb.y, rb.width, rb.height,
+        box_typing(a, a->root_spin) ? "true" : "false",
+        a->type_base, kb.x, kb.y, kb.width, kb.height,
+        a->low, low_name, lb.x, lb.y, lb.width, lb.height,
+        box_typing(a, a->low_spin) ? "true" : "false",
+        a->high, high_name, hb.x, hb.y, hb.width, hb.height,
+        box_typing(a, a->high_spin) ? "true" : "false", dim->str, keys_note,
+        keys->str, held->str, voices, key_note,
+        note_pos, a->key_note, gtk_label_get_text(GTK_LABEL(a->pos_label)));
+    g_string_free(keys, TRUE);
+    g_string_free(held, TRUE);
+    g_string_free(dim, TRUE);
     char *tmp = g_strconcat(a->state_file, ".tmp", NULL);
     if (g_file_set_contents(tmp, json, -1, NULL))
         g_rename(tmp, a->state_file);
@@ -2372,6 +3164,11 @@ int main(int argc, char **argv)
     a->spp = 1;
     a->seam_half = 160;
     a->fade_ms = FADE_DEFAULT_MS;
+    a->root = ROOT_DEFAULT;
+    a->low = NOTE_MIN;
+    a->high = NOTE_MAX;
+    a->type_base = ROOT_DEFAULT - 12;
+    a->mouse_note = a->key_note = -1;
 
     gtk_init(&argc, &argv);
     if (argc > 2 || (argc == 2 && argv[1][0] == '-')) {
@@ -2393,6 +3190,7 @@ int main(int argc, char **argv)
     gtk_widget_show_all(a->win);
     update_sensitivity(a);
     fade_unfocus(a); /* GTK starts with the keyboard in the fade box */
+    note_boxes_unfocus(a);
 
     a->state_file = g_getenv("LOOPBENCH_STATE_FILE");
     if (a->state_file)
