@@ -26,6 +26,7 @@
 
 #define DRAG_START_PX 4.0
 #define NUDGE_READOUT_MS 3000
+#define NUDGE_COARSE 10 /* steps an arrow key takes with Shift held */
 
 /* What can be moved: either marker, or the whole loop at the length it has. */
 enum { MARK_NONE = -1, MARK_START = 0, MARK_END = 1, MARK_LOOP = 2 };
@@ -58,16 +59,20 @@ typedef struct {
 
     int64_t loop_s, loop_e; /* loop plays frames [loop_s, loop_e) */
     double fade_ms;         /* loop fade asked for; the loop may allow less */
-    double fade_like;       /* how alike the two sides of that fade are, 0 to 1 */
+    int64_t fade_lag;       /* how far the two sides of that fade are out of step, in frames */
+    double fade_like;       /* how alike they are once the fade has them in step, 0 to 1 */
     double match;           /* how well the loop end lines up with the start; see match_span */
+    gboolean pitch_known;   /* the two ends of the loop are the same wave, so its pitch can be told */
+    double pitch_cents;     /* how far the held loop is from the recorded note; above zero is sharp */
     int64_t cursor;         /* where Play starts from */
     gboolean modified;
     gboolean ui_playing;
     int64_t play_pos;  /* playhead as last read from the engine */
-    int64_t play_wrap; /* where the pass being played jumps back to the loop start */
+    int64_t play_wrap; /* where the pass being played comes round into the loop */
     int64_t play_fade; /* length of the fade that pass is in, 0 when it is not fading */
-    int64_t play_into; /* the loop start that fade is blending into */
-    double play_like;  /* how alike the two sides of that fade are */
+    int64_t play_into; /* the place in the loop that fade is blending into */
+    int64_t play_lag;  /* how far the two sides of that fade are out of step */
+    double play_like;  /* how alike they are once in step */
     int64_t shown_pos;
 
     double view_start; /* frame at the left edge of the waveform */
@@ -212,6 +217,21 @@ static void match_text(const App *a, char *buf, size_t n)
         g_snprintf(buf, n, "Match %.1f%%", floor(a->match * 1000) / 10);
 }
 
+/* How far the pitch of the held loop is from that of the note as recorded,
+ * and which way, as shown. Under a twentieth of a cent it is in tune: the
+ * figure would read 0.0. */
+static void pitch_text(const App *a, char *buf, size_t n)
+{
+    double off = fabs(a->pitch_cents);
+    if (!a->pitch_known)
+        g_strlcpy(buf, "Pitch \u2014", n);
+    else if (off < 0.05)
+        g_strlcpy(buf, "Pitch in tune", n);
+    else
+        g_snprintf(buf, n, "Pitch %.*f cents %s", off < 99.95 ? 1 : 0, off,
+                   a->pitch_cents > 0 ? "sharp" : "flat");
+}
+
 static void read_pass(App *a)
 {
     const Engine *e = &a->eng;
@@ -219,6 +239,7 @@ static void read_pass(App *a)
     a->play_wrap = e->wrap_at;
     a->play_fade = fading ? e->xf_len : 0;
     a->play_into = fading ? e->xf_pos + e->xf_len - e->xf_k : 0;
+    a->play_lag = fading ? e->xf_lag : 0;
     a->play_like = e->xf_like;
 }
 
@@ -370,37 +391,60 @@ static void update_loop_label(App *a)
     g_free(m);
 
     /* Beside the fade box: the longest fade the loop allows, when that is
-     * less than was asked for, and how far the middle of the fade is raised
-     * to hold the level, when the two sides are not in step. */
+     * less than was asked for; how far the fade glides, when the end of the
+     * loop is out of step with the start; and how far the middle of the fade
+     * is raised to hold the level, when the two sides are still not alike. */
     int64_t fade = fade_frames(a);
-    a->fade_like = fade ? engine_fade_like(&a->eng, a->loop_e, a->loop_s, fade) : 1;
+    a->fade_lag = fade ? engine_fade_lag(&a->eng, a->loop_e, a->loop_s, fade) : 0;
+    a->fade_like = fade ? engine_fade_like_at(&a->eng, a->loop_e, a->loop_s, fade, a->fade_lag) : 1;
     a->match = sample_match(a->smp, a->loop_s, a->loop_e, match_span(a));
+    a->pitch_known = engine_loop_cents(&a->eng, a->loop_s, a->loop_e, &a->pitch_cents);
     float go, gi;
     engine_fade_gains(a->fade_like, 0.5, &go, &gi);
     double lift = 20 * log10(go + gi);
-    gboolean limited = fade < fade_want(a), lifted = lift >= 0.05;
-    char max_ms[32] = "", lift_db[32] = "";
+    gboolean limited = fade < fade_want(a), glides = a->fade_lag != 0, lifted = lift >= 0.05;
+    gint64 off = llabs(a->fade_lag);
+    const char *unit = off == 1 ? "sample" : "samples";
+    char max_ms[32] = "", glide[40] = "", lift_db[32] = "";
     if (limited)
         g_snprintf(max_ms, sizeof max_ms, "max %.1f ms", fade * 1000.0 / rate);
+    if (glides)
+        g_snprintf(glide, sizeof glide, "glide %" G_GINT64_FORMAT " %s", off, unit);
     if (lifted)
         g_snprintf(lift_db, sizeof lift_db, "lift +%.1f dB", lift);
-    m = g_strconcat(max_ms, limited && lifted ? "\n" : "", lift_db, NULL);
+    /* Two lines fit in the row. */
+    m = g_strconcat(max_ms, limited && (glides || lifted) ? "\n" : "", glide,
+                    glides && lifted ? (limited ? "  \u00b7  " : "\n") : "", lift_db, NULL);
     gtk_label_set_text(GTK_LABEL(a->fade_note), m);
     g_free(m);
+    char *glide_tip = !glides ? g_strdup("") : g_strdup_printf(
+        "The end of the loop is %" G_GINT64_FORMAT " %s out of step with the sound before the "
+        "loop start. Rather than let the two cancel where they overlap, the fade plays the "
+        "note a little %s for its length, so that it comes round in step: a bend in pitch, "
+        "which grows with this figure. Moving the loop end %" G_GINT64_FORMAT " %s %s, or the "
+        "loop start as far %s, brings it to 0.",
+        off, unit, a->fade_lag > 0 ? "slower" : "faster", off, unit,
+        a->fade_lag > 0 ? "earlier" : "later", a->fade_lag > 0 ? "later" : "earlier");
     m = g_strconcat(
         !limited ? ""
         : a->loop_e - a->loop_s <= a->loop_s
             ? "The fade can be no longer than the loop."
             : "The fade can be no longer than the part of the note before the loop start, "
               "which is what fades in.",
-        limited && lifted ? "\n" : "",
-        lifted ? "The end of the loop and the sound before the loop start are not in step, so "
-                 "they partly cancel where they overlap. Both are raised by up to this much in "
-                 "the middle of the fade to keep the level of the note from dipping."
-               : "",
+        limited && (glides || lifted) ? "\n" : "",
+        glide_tip,
+        glides && lifted ? "\n" : "",
+        !lifted ? ""
+        : glides ? "Even so the two are not the same wave, and partly cancel. Both are raised "
+                   "by up to this much in the middle of the fade to keep the level of the note "
+                   "from dipping."
+                 : "The end of the loop and the sound before the loop start are not alike, so "
+                   "they partly cancel where they overlap. Both are raised by up to this much in "
+                   "the middle of the fade to keep the level of the note from dipping.",
         NULL);
     gtk_widget_set_tooltip_text(a->fade_note, *m ? m : NULL);
     g_free(m);
+    g_free(glide_tip);
 }
 
 static void update_pos_label(App *a, int64_t pos)
@@ -448,7 +492,7 @@ static void set_loop(App *a, int64_t s, int64_t e, gboolean by_user)
     a->loop_s = s;
     a->loop_e = e;
     audio_lock(a);
-    engine_set_loop(&a->eng, s, e, a->drag != MARK_NONE);
+    engine_set_loop(&a->eng, s, e);
     read_pass(a);
     audio_unlock(a);
     if (by_user && !a->modified) {
@@ -529,7 +573,10 @@ static void hide_nudge_readout(App *a)
     gtk_widget_queue_draw(a->wave);
 }
 
-static void nudge_marker(App *a, int dir, int steps)
+/* Moves what the arrow keys move by `steps` samples, or as many zero
+ * crossings on. The keys place a marker on any sample, whether or not a drag
+ * would snap: one sample is the finest a loop point can be set. */
+static void nudge_marker(App *a, int dir, int steps, gboolean crossings)
 {
     if (a->nudge_timer)
         g_source_remove(a->nudge_timer);
@@ -540,9 +587,7 @@ static void nudge_marker(App *a, int dir, int steps)
     marker_range(a, a->active, &lo, &hi);
     int64_t pos = mark_pos(a, a->active);
     for (int i = 0; i < steps; i++) {
-        int64_t next = pos + dir;
-        if (snap_on(a))
-            next = sample_zero_step(a->smp, pos, dir, lo, hi);
+        int64_t next = crossings ? sample_zero_step(a->smp, pos, dir, lo, hi) : pos + dir;
         if (next < lo || next > hi)
             break;
         pos = next;
@@ -913,7 +958,7 @@ static void draw_snap_hint(App *a, cairo_t *cr, double top, double h, gboolean o
  * in is the `n` frames leading up to `into`; those play unchanged where they
  * are, so they get only a bar along the top to point them out. */
 static void draw_fade(App *a, cairo_t *cr, double top, double h, int W, int64_t end,
-                      int64_t into, int64_t n, double like, double strength)
+                      int64_t into, int64_t n, int64_t lag, double like, double strength)
 {
     if (n <= 0)
         return;
@@ -944,7 +989,8 @@ static void draw_fade(App *a, cairo_t *cr, double top, double h, int W, int64_t 
     }
     cairo_set_dash(cr, NULL, 0, 0);
 
-    double b1 = s2x(a, into), b0 = MIN(s2x(a, into - n), b1 - 2);
+    /* A fade that glides takes what it fades in from that much further on. */
+    double b1 = s2x(a, into), b0 = MIN(s2x(a, into - n + lag), b1 - 2);
     b0 = CLAMP(b0, -8, W + 8);
     b1 = CLAMP(b1, -8, W + 8);
     set_color(cr, C_FADE, 0.8 * strength);
@@ -952,33 +998,41 @@ static void draw_fade(App *a, cairo_t *cr, double top, double h, int W, int64_t 
     cairo_fill(cr);
 
     if (strength == 1) {
-        static const char *const names[] = {"fade", "fades in at loop end"};
+        /* For each, the longest name there is room for. */
+        const char *const names[2][2] = {{lag ? "fade, gliding" : "fade", "fade"},
+                                         {"fades in at loop end", NULL}};
         for (int part = 0; part < 2; part++) {
             double l0 = MAX(part ? b0 : v0, 0), l1 = MIN(part ? b1 : v1, W);
-            PangoLayout *l = text_layout(a->wave, names[part], 0.82, FALSE);
-            int tw, th;
-            pango_layout_get_pixel_size(l, &tw, &th);
-            if (l1 - l0 >= tw + 12) {
-                set_color(cr, C_FADE, 1);
-                cairo_move_to(cr, floor((l0 + l1 - tw) / 2), top + FADE_BAR + 3);
-                pango_cairo_show_layout(cr, l);
+            for (int alt = 0; alt < 2 && names[part][alt]; alt++) {
+                PangoLayout *l = text_layout(a->wave, names[part][alt], 0.82, FALSE);
+                int tw, th;
+                pango_layout_get_pixel_size(l, &tw, &th);
+                gboolean fits = l1 - l0 >= tw + 12;
+                if (fits) {
+                    set_color(cr, C_FADE, 1);
+                    cairo_move_to(cr, floor((l0 + l1 - tw) / 2), top + FADE_BAR + 3);
+                    pango_cairo_show_layout(cr, l);
+                }
+                g_object_unref(l);
+                if (fits)
+                    break;
             }
-            g_object_unref(l);
         }
     }
     cairo_restore(cr);
 }
 
 /* TRUE while the pass being played is heading for a wrap somewhere other than
- * the end marker, because the marker was pulled back during the pass or was
- * moved once the pass had begun to fade. */
+ * the end marker: the marker was taken back from under the playhead, which
+ * is coming round into the loop a fade further on, or was moved once the
+ * pass had begun to fade. */
 static gboolean pass_finishing(const App *a)
 {
     return a->ui_playing && a->play_wrap != a->loop_e && a->play_pos < a->play_wrap &&
            gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn));
 }
 
-/* A dashed line where that pass will jump back to the loop start. */
+/* A dashed line where that pass will come round. */
 static void draw_pass_end(App *a, cairo_t *cr, double top, double bottom)
 {
     if (!pass_finishing(a))
@@ -1020,16 +1074,20 @@ static gboolean drag_readout(const App *a, char *buf, size_t n)
 
 /* Lays the readout out inside the loop, against the marker line and next to
  * the marker's flag: the loop figures, and under them how well the loop end
- * matches the start where it is now. Returns its text layout, or NULL when
- * nothing is being moved. */
+ * matches the start where it is now. For a move by the arrow keys, which is
+ * how a loop is tuned, how far the held pitch is from the recorded note
+ * comes under that. Returns its text layout, or NULL when nothing is being
+ * moved. */
 static PangoLayout *drag_readout_layout(const App *a, double box[4])
 {
-    char buf[64], match[32];
+    char buf[64], match[32], pitch[48];
     if (!drag_readout(a, buf, sizeof buf))
         return NULL;
     int which = readout_for(a);
     match_text(a, match, sizeof match);
-    char *both = g_strconcat(buf, "\n", match, NULL);
+    pitch_text(a, pitch, sizeof pitch);
+    gboolean keyed = a->drag == MARK_NONE;
+    char *both = g_strconcat(buf, "\n", match, keyed ? "\n" : "", keyed ? pitch : "", NULL);
     int W = wave_w(a), H = wave_h(a);
     PangoLayout *l = text_layout(a->wave, both, 0.9, TRUE);
     g_free(both);
@@ -1127,11 +1185,11 @@ static gboolean wave_draw(GtkWidget *w, cairo_t *cr, App *a)
     /* Where the loop blends as it is set, and, fainter, where the pass being
      * played is blending if that is somewhere else. */
     int64_t fade = fade_frames(a);
-    draw_fade(a, cr, top, h, W, a->loop_e, a->loop_s, fade, a->fade_like, 1);
+    draw_fade(a, cr, top, h, W, a->loop_e, a->loop_s, fade, a->fade_lag, a->fade_like, 1);
     if (a->ui_playing && a->play_fade &&
         (a->play_wrap != a->loop_e || a->play_into != a->loop_s || a->play_fade > fade))
-        draw_fade(a, cr, top, h, W, a->play_wrap, a->play_into, a->play_fade, a->play_like,
-                  0.55);
+        draw_fade(a, cr, top, h, W, a->play_wrap, a->play_into, a->play_fade, a->play_lag,
+                  a->play_like, 0.55);
 
     draw_snap_hint(a, cr, top, h, FALSE);
     draw_pass_end(a, cr, top, H);
@@ -1224,7 +1282,8 @@ static gboolean overview_draw(GtkWidget *w, cairo_t *cr, App *a)
  * shows, dimmed, what the recording did next (or before), so a loop that
  * repeats cleanly shows the two curves lying on top of each other. With a
  * loop fade, what is played before the seam is the end of the loop giving
- * way to what the recording did before the loop start; that is drawn too. */
+ * way to what the recording did before the loop start, the two gliding into
+ * step if they are not; that is drawn too. */
 static void seam_curve(cairo_t *cr, const float *v, int k0, int k1, double cx, double pps,
                        double mid, double amp, gboolean dots)
 {
@@ -1281,12 +1340,9 @@ static gboolean seam_draw(GtkWidget *w, cairo_t *cr, App *a)
         }
         if (k < 0) {
             played[k] = at_end[k];
-            if (k >= -fade) {
-                float go, gi;
-                engine_fade_gains(a->fade_like, (double)(fade + k + 1) / (double)(fade + 1),
-                                  &go, &gi);
-                played[k] = go * at_end[k] + gi * at_start[k];
-            }
+            if (k >= -fade)
+                played[k] = engine_fade_frame(s->mix, s->frames, a->loop_e, a->loop_s, fade,
+                                              a->fade_lag, a->fade_like, fade + k);
         }
     }
     double amp = ((bottom - top) / 2 - 3) / peak;
@@ -1334,32 +1390,35 @@ static gboolean seam_draw(GtkWidget *w, cairo_t *cr, App *a)
     set_color(cr, C_TEXT_HI, 1);
     draw_text(w, cr, "Loop seam", 10, 5, 0, 0, 0.9, TRUE);
     set_color(cr, fade ? C_FADE : C_END, 1);
-    draw_text(w, cr, fade ? "end of loop, fading \u2192" : "end of loop \u2192", cx - 10, 5, 1, 0,
-              0.82, FALSE);
+    draw_text(w, cr,
+              !fade ? "end of loop \u2192"
+              : a->fade_lag ? "end of loop, gliding \u2192" : "end of loop, fading \u2192",
+              cx - 10, 5, 1, 0, 0.82, FALSE);
     set_color(cr, C_START, 1);
     draw_text(w, cr, "\u2192 back at loop start", cx + 10, 5, 0, 0, 0.82, FALSE);
 
     /* How far the first loop sample is from where the sound was heading:
      * on along the recording, or with a fade nearly all the way over to
      * the loop start already. */
-    float expect = a->loop_e < s->frames ? s->mix[a->loop_e] : s->mix[a->loop_e - 1];
-    float go = 1, gi = 0;
-    if (fade)
-        engine_fade_gains(a->fade_like, (double)fade / (double)(fade + 1), &go, &gi);
-    double step = fabsf(s->mix[a->loop_s] - (go * expect + gi * s->mix[a->loop_s]));
-    char step_s[48], each[40], over[32], match[32];
+    float expect = engine_fade_frame(s->mix, s->frames, a->loop_e, a->loop_s, fade, a->fade_lag,
+                                     a->fade_like, fade);
+    double step = fabsf(s->mix[a->loop_s] - expect);
+    char step_s[48], each[40], over[32], match[32], pitch[48];
     g_snprintf(step_s, sizeof step_s, "Step at seam  %.1f%% of peak", 100.0 * step / peak);
     g_snprintf(each, sizeof each, "%d samples each side", N);
     g_snprintf(over, sizeof over, "over %.1f ms", match_span(a) * 1000.0 / s->rate);
     match_text(a, match, sizeof match);
+    pitch_text(a, pitch, sizeof pitch);
 
     /* The match figure first, then as much of the rest as there is room for
-     * beside the label in the middle. */
+     * beside the label in the middle: the pitch of the held loop before the
+     * others. */
 #define SEP "   \u00b7   "
     char *rest[] = {
-        g_strconcat("  ", over, SEP, step_s, SEP, each, NULL),
-        g_strconcat(SEP, step_s, SEP, each, NULL),
-        g_strconcat(SEP, step_s, NULL),
+        g_strconcat("  ", over, SEP, pitch, SEP, step_s, SEP, each, NULL),
+        g_strconcat(SEP, pitch, SEP, step_s, SEP, each, NULL),
+        g_strconcat(SEP, pitch, SEP, step_s, NULL),
+        g_strconcat(SEP, pitch, NULL),
         g_strdup(""),
     };
 #undef SEP
@@ -1556,11 +1615,6 @@ static void end_drag(App *a, gboolean cancel)
     a->snap_hint = -1;
     if (cancel)
         move_marker(a, which, a->drag_orig, FALSE);
-    /* The marker has come to rest: the pass being played may now end at it. */
-    audio_lock(a);
-    engine_set_loop(&a->eng, a->loop_s, a->loop_e, FALSE);
-    read_pass(a);
-    audio_unlock(a);
     set_wave_cursor(a, hover_cursor(a->hover));
     gtk_widget_queue_draw(a->wave);
 }
@@ -1817,7 +1871,7 @@ static void open_path(App *a, const char *path)
         sample_default_loop(s, &a->loop_s, &a->loop_e);
     }
     engine_init(&a->eng, s->ch[0], s->ch[1], s->channels, s->frames, s->rate);
-    engine_set_loop(&a->eng, a->loop_s, a->loop_e, FALSE);
+    engine_set_loop(&a->eng, a->loop_s, a->loop_e);
     engine_set_loop_on(&a->eng, gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(a->loop_btn)));
     engine_set_fade(&a->eng, fade_want(a));
     a->play_fade = 0;
@@ -1905,7 +1959,8 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, App *a)
         save_as(a);
         return TRUE;
     }
-    if (ctrl || (ev->state & GDK_MOD1_MASK))
+    gboolean arrow = key == GDK_KEY_Left || key == GDK_KEY_Right;
+    if ((ctrl && !arrow) || (ev->state & GDK_MOD1_MASK))
         return FALSE;
 
     if (fade_typing(a)) {
@@ -1939,8 +1994,10 @@ static gboolean on_key(GtkWidget *w, GdkEventKey *ev, App *a)
         return TRUE;
     case GDK_KEY_Left:
     case GDK_KEY_Right:
+        /* A sample at a time, ten with Shift; with Ctrl from one zero
+         * crossing to the next, ten of those with Shift. */
         if (a->drag == MARK_NONE)
-            nudge_marker(a, key == GDK_KEY_Left ? -1 : 1, shift ? 10 : 1);
+            nudge_marker(a, key == GDK_KEY_Left ? -1 : 1, shift ? NUDGE_COARSE : 1, ctrl);
         return TRUE;
     case GDK_KEY_Tab:
     case GDK_KEY_ISO_Left_Tab:
@@ -2105,7 +2162,10 @@ static void build_ui(App *a)
                                 "Dragged markers are pulled to nearby points where the wave "
                                 "crosses zero going up, which avoids clicks. A faint tick shows "
                                 "the point the marker will land on. Hold Shift while dragging "
-                                "to place a marker freely");
+                                "to place a marker freely. The arrow keys are not pulled: they "
+                                "move a marker one sample at a time, ten with Shift, and to the "
+                                "next crossing with Ctrl. Tab chooses what they move: the start "
+                                "marker, the end marker, or the whole loop at the length it has");
     gtk_widget_set_can_focus(a->snap_btn, FALSE);
     gtk_box_pack_start(GTK_BOX(bar), a->snap_btn, FALSE, FALSE, 0);
 
@@ -2209,7 +2269,13 @@ static void build_ui(App *a)
                                 "the recording leading up to the loop start, sample by sample, "
                                 "over the length of the fade (10 ms at least). At 100% they "
                                 "are the same wave. It measures the recording, so the fade "
-                                "does not hide a poor match.");
+                                "does not hide a poor match.\n\n"
+                                "Pitch is how far the held loop is from the pitch of the note "
+                                "as recorded, in cents. A loop goes round once in its length, "
+                                "so it is flat when it is longer than a whole number of cycles "
+                                "of the note and sharp when it is shorter: move the loop end "
+                                "earlier, or the loop start later, when it is flat. A dash "
+                                "means the two ends of the loop are not the same wave.");
     g_signal_connect(a->seam, "scroll-event", G_CALLBACK(seam_scroll), a);
     gtk_box_pack_start(GTK_BOX(root), a->seam, FALSE, FALSE, 0);
 }
@@ -2246,16 +2312,21 @@ static gboolean write_state(gpointer ud)
     g_ascii_formatd(vs, sizeof vs, "%.6f", a->view_start);
     g_ascii_formatd(sp, sizeof sp, "%.9f", a->spp);
     double box[4] = {0, 0, 0, 0};
-    char shown_match[32] = "", mt[G_ASCII_DTOSTR_BUF_SIZE];
+    char shown_match[32] = "", shown_pitch[48] = "", mt[G_ASCII_DTOSTR_BUF_SIZE];
+    char pc[G_ASCII_DTOSTR_BUF_SIZE] = "null";
     PangoLayout *layout = drag_readout_layout(a, box);
     if (layout) {
-        /* As laid out for drawing: the loop figures, then the match. */
-        char **lines = g_strsplit(pango_layout_get_text(layout), "\n", 2);
-        g_strlcpy(readout, lines[0] ? lines[0] : "", sizeof readout);
-        g_strlcpy(shown_match, lines[0] && lines[1] ? lines[1] : "", sizeof shown_match);
+        /* As laid out for drawing: the loop figures, the match, the pitch. */
+        char **lines = g_strsplit(pango_layout_get_text(layout), "\n", 3);
+        guint n = g_strv_length(lines);
+        g_strlcpy(readout, n > 0 ? lines[0] : "", sizeof readout);
+        g_strlcpy(shown_match, n > 1 ? lines[1] : "", sizeof shown_match);
+        g_strlcpy(shown_pitch, n > 2 ? lines[2] : "", sizeof shown_pitch);
         g_strfreev(lines);
         g_object_unref(layout);
     }
+    if (a->smp && a->pitch_known)
+        g_ascii_formatd(pc, sizeof pc, "%.6f", a->pitch_cents);
     g_ascii_formatd(mt, sizeof mt, "%.9f", a->smp ? a->match : -1.0);
     char *json = g_strdup_printf(
         "{\"loaded\": %s, \"frames\": %" G_GINT64_FORMAT ", \"rate\": %d, "
@@ -2264,9 +2335,10 @@ static gboolean write_state(gpointer ud)
         "\"cursor\": %" G_GINT64_FORMAT ", "
         "\"modified\": %s, \"active\": \"%s\", \"snap_hint\": %" G_GINT64_FORMAT ", "
         "\"readout\": \"%s\", \"readout_box\": [%d, %d, %d, %d], "
-        "\"readout_match\": \"%s\", \"match\": %s, \"match_span\": %" G_GINT64_FORMAT ", "
+        "\"readout_match\": \"%s\", \"readout_pitch\": \"%s\", \"pitch\": %s, "
+        "\"match\": %s, \"match_span\": %" G_GINT64_FORMAT ", "
         "\"fade_ms\": %s, \"fade_frames\": %" G_GINT64_FORMAT ", "
-        "\"fade_like\": %s, \"fade_note\": \"%s\", "
+        "\"fade_lag\": %" G_GINT64_FORMAT ", \"fade_like\": %s, \"fade_note\": \"%s\", "
         "\"blend\": [%" G_GINT64_FORMAT ", %" G_GINT64_FORMAT "], "
         "\"fade_box\": [%d, %d, %d, %d], \"fade_typing\": %s, "
         "\"view_start\": %s, \"spp\": %s, "
@@ -2277,8 +2349,8 @@ static gboolean write_state(gpointer ud)
         a->active == MARK_START ? "start" : a->active == MARK_END ? "end" : "loop",
         a->snap_hint, readout,
         (int)box[0], (int)box[1], (int)box[2], (int)box[3],
-        shown_match, mt, a->smp ? match_span(a) : 0,
-        fm, a->smp ? fade_frames(a) : 0, fl, note, blend, blend_into,
+        shown_match, shown_pitch, pc, mt, a->smp ? match_span(a) : 0,
+        fm, a->smp ? fade_frames(a) : 0, a->smp ? a->fade_lag : 0, fl, note, blend, blend_into,
         fb.x, fb.y, fb.width, fb.height, fade_typing(a) ? "true" : "false",
         vs, sp, wx, wy, wave_w(a), wave_h(a),
         SDL_GetCurrentAudioDriver() ? SDL_GetCurrentAudioDriver() : "");

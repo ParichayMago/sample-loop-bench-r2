@@ -297,7 +297,7 @@ static void test_engine(const Sample *s)
     int64_t ls = 1000, le = 1800;
 
     engine_init(&e, s->ch[0], NULL, 1, s->frames, s->rate);
-    engine_set_loop(&e, ls, le, false);
+    engine_set_loop(&e, ls, le);
     engine_render(&e, out, 64);
     int silent = 1;
     for (int i = 0; i < 64; i++)
@@ -317,7 +317,7 @@ static void test_engine(const Sample *s)
 
     /* Move the end later while playing: no jump, the longer loop is used. */
     int64_t at = e.pos;
-    engine_set_loop(&e, ls, 2500, false);
+    engine_set_loop(&e, ls, 2500);
     engine_render(&e, out, 2000);
     bad = 0;
     for (int i = 0; i < 2000; i++) {
@@ -327,72 +327,71 @@ static void test_engine(const Sample *s)
     CHECK(bad == 0, "a later loop end takes effect without a jump");
 
     /* Drag the end back past the playhead: the marker sweeps down to and
-     * past the playhead, yet the pass being played runs on to the end it was
-     * heading for, and only then does the loop take its new, shorter length. */
+     * past the playhead. The pass being played does not run on to the end it
+     * was heading for: each time the end is taken back from under the
+     * playhead, the playhead comes round to the place a whole loop back,
+     * and nothing but the loop as it then is gets played. */
     while (e.pos != 2200)
         engine_render(&e, out, 1);
-    for (int64_t end = 2480; end >= 1500; end -= 20) {
-        engine_set_loop(&e, ls, end, true);
-        engine_render(&e, out, 1);
-    }
-    engine_set_loop(&e, ls, 1500, false);
-    CHECK(e.playing && e.pos == 2250 && e.wrap_at == 2500,
-          "dragging the loop end back past the playhead does not move the playhead");
-    engine_render(&e, out, 3000);
+    int outside = 0, jumps = 0, odd = 0;
+    int64_t end = 2500;
     bad = 0;
     for (int i = 0; i < 3000; i++) {
-        int64_t f = i < 250 ? 2250 + i : ls + (i - 250) % (1500 - ls);
-        bad += out[i] != s->ch[0][f];
+        if (i < 50) {
+            end = 2480 - 20 * i;
+            int64_t was = e.pos;
+            engine_set_loop(&e, ls, end);
+            jumps += e.pos != was;
+            odd += (was - e.pos) % (end - ls) != 0 || e.pos > was;
+        }
+        outside += e.pos < ls || e.pos >= end;
+        bad += e.wrap_at != end || e.wrap_to != ls;
+        int64_t at = e.pos;
+        engine_render(&e, out + i, 1);
+        bad += out[i] != s->ch[0][at] || e.pos != (at + 1 < end ? at + 1 : ls);
     }
-    CHECK(bad == 0, "the current pass finishes at the old end, then the shorter loop repeats "
-                    "(%d wrong)", bad);
-    CHECK(e.pos >= ls && e.pos < 1500 && e.wrap_at == 1500, "the new end is in force after the wrap");
+    CHECK(end == 1500 && outside == 0 && jumps == 1 && odd == 0 && bad == 0,
+          "an end dragged back past the playhead: the playhead comes round by the length the "
+          "loop then has (%d times, %d not so) and is never left outside the loop (%d frames); "
+          "what plays is the loop as the marker has it, sample for sample (%d wrong)",
+          jumps, odd, outside, bad);
 
-    /* A drag that goes on over several passes: each pass takes the end as it
-     * stands when the pass begins. */
-    engine_set_loop(&e, ls, 1400, true);
-    engine_render(&e, out, (int)(1500 - e.pos));
-    CHECK(e.pos == ls && e.wrap_at == 1400, "during a drag the pass under way keeps its length");
-    engine_set_loop(&e, ls, 1300, true);
-    engine_render(&e, out, 400);
-    CHECK(out[399] == s->ch[0][1399] && e.pos == ls && e.wrap_at == 1300,
-          "and each new pass takes the end where the marker then is");
-    engine_set_loop(&e, ls, 1500, false);
-
-    /* Dropped still ahead of the playhead: the current pass ends there. */
+    /* Still ahead of the playhead, the end is where the pass being played
+     * ends, whether or not the marker goes on moving. */
     while (e.pos != 1200)
         engine_render(&e, out, 1);
-    engine_set_loop(&e, ls, 1400, true);
-    engine_set_loop(&e, ls, 1300, true);
-    CHECK(e.wrap_at == 1500, "a pass is not shortened while the end is still moving");
-    engine_set_loop(&e, ls, 1300, false);
+    engine_set_loop(&e, ls, 1400);
+    engine_set_loop(&e, ls, 1300);
+    CHECK(e.pos == 1200 && e.wrap_at == 1300, "an end taken back to ahead of the playhead does "
+          "not move the playhead");
     engine_render(&e, out, 100);
     CHECK(out[99] == s->ch[0][1299] && e.pos == ls,
-          "an end left ahead of the playhead applies to the current pass");
+          "and the pass being played ends there");
 
-    /* While a pass is finishing past the marker, moving the end later than
-     * where it is heading extends it at once. */
-    engine_set_loop(&e, ls, 1500, false);
+    /* An end taken back and then on again before the playhead gets there. */
+    engine_set_loop(&e, ls, 1500);
     while (e.pos != 1400)
         engine_render(&e, out, 1);
-    engine_set_loop(&e, ls, 1200, true);
-    engine_set_loop(&e, ls, 1600, true);
+    engine_set_loop(&e, ls, 1450);
+    engine_set_loop(&e, ls, 1600);
     engine_render(&e, out, 200);
     CHECK(out[199] == s->ch[0][1599] && e.pos == ls, "a later end takes effect at once");
 
-    /* A finishing pass still gives way to a click elsewhere. */
-    engine_set_loop(&e, ls, 1500, false);
-    while (e.pos != 1400)
+    /* A click elsewhere moves the playhead as it always does. */
+    engine_set_loop(&e, ls, 1500);
+    while (e.pos != 1450)
         engine_render(&e, out, 1);
-    engine_set_loop(&e, ls, 1200, false);
-    engine_seek(&e, 1050);
-    engine_render(&e, out, 150);
-    CHECK(e.pos == ls && e.wrap_at == 1200, "moving the playhead by hand drops the unfinished pass");
-    engine_set_loop(&e, ls, 1500, false);
+    engine_set_loop(&e, ls, 1200);
+    CHECK(e.pos == 1050 && e.wrap_at == 1200,
+          "an end set back behind the playhead brings the playhead round into the loop");
+    engine_seek(&e, 1100);
+    engine_render(&e, out, 100);
+    CHECK(e.pos == ls && e.wrap_at == 1200, "and the playhead can still be moved by hand");
+    engine_set_loop(&e, ls, 1500);
 
     /* Move the start past the playhead: it plays on and falls into the new loop. */
     engine_play(&e, 1100);
-    engine_set_loop(&e, 1300, 1500, false);
+    engine_set_loop(&e, 1300, 1500);
     engine_render(&e, out, 3000);
     CHECK(e.playing && e.pos >= 1300 && e.pos < 1500, "a later loop start is picked up");
 
@@ -431,7 +430,7 @@ static void test_engine(const Sample *s)
           "stop fades out within %d samples", e.fade_len);
 
     /* A loop that runs to the very end of the file wraps too. */
-    engine_set_loop(&e, s->frames - 500, s->frames, false);
+    engine_set_loop(&e, s->frames - 500, s->frames);
     engine_play(&e, s->frames - 100);
     engine_render(&e, out, 1000);
     CHECK(e.playing && e.pos >= s->frames - 500, "a loop ending at the last sample repeats");
@@ -447,57 +446,51 @@ static void test_engine(const Sample *s)
     CHECK(bad == 0, "two channels are rendered interleaved");
 }
 
-/* Shortening a loop while it plays: the pass under way must come out exactly
- * as if nothing had been changed, and the very next pass must wrap at the new
- * end. Checked for an end set in one go and for one dragged there. */
+/* Shortening a loop while it plays, with no fade: from then on what comes
+ * out is the note and its loop as it now is, sample for sample. A playhead
+ * that the new end is still ahead of plays on to it. One that is past it
+ * does not run on to the end the loop had: it is brought round at once, a
+ * whole number of the loop's new lengths back, which is where a note played
+ * with that loop from the start would be by then. */
 static void test_shortened_loop(const Sample *s)
 {
-    enum { LS = 2000, OLD_END = 6000, NEW_END = 3000, AT = 4500 };
-    static float ref_out[OLD_END + 8], out[OLD_END + 8], next[3 * (NEW_END - LS)];
-
-    for (int dragged = 0; dragged <= 1; dragged++) {
-        const char *how = dragged ? "dragged" : "set";
-        Engine ref, e;
-        engine_init(&ref, s->ch[0], NULL, 1, s->frames, s->rate);
-        engine_set_loop(&ref, LS, OLD_END, false);
-        e = ref;
-        engine_play(&ref, 0);
+    enum { LS = 2000, OLD_END = 6000, NEW_END = 3000, LEN = NEW_END - LS, N = 3 * LEN };
+    static float out[N], ref_out[N], skip[OLD_END];
+    static const int ats[] = {2500, 2999, 3000, 3001, 4500, 5999};
+    int moved = 0, wrong = 0, apart = 0, outside = 0;
+    for (size_t k = 0; k < sizeof ats / sizeof ats[0]; k++) {
+        Engine e, ref;
+        engine_init(&e, s->ch[0], NULL, 1, s->frames, s->rate);
+        ref = e;
+        engine_set_loop(&e, LS, OLD_END);
+        engine_set_loop(&ref, LS, NEW_END);
         engine_play(&e, 0);
+        engine_play(&ref, 0);
+        engine_render(&e, skip, ats[k]);
+        engine_render(&ref, skip, ats[k]);
 
-        /* Play into the first pass, then shorten the loop to end behind the playhead. */
-        engine_render(&ref, ref_out, AT);
-        engine_render(&e, out, AT);
-        int n = AT;
-        if (dragged) {
-            for (int64_t end = OLD_END - 100; end > NEW_END; end -= 100) {
-                engine_set_loop(&e, LS, end, true);
-                engine_render(&ref, ref_out + n, 1);
-                engine_render(&e, out + n, 1);
-                n++;
-            }
-            engine_set_loop(&e, LS, NEW_END, true);
+        engine_set_loop(&e, LS, NEW_END);
+        int64_t p = ats[k] < NEW_END ? ats[k] : LS + (ats[k] - LS) % LEN;
+        moved += e.pos != p || e.wrap_at != NEW_END || e.wrap_to != LS;
+        for (int i = 0; i < N; i++) {
+            outside += e.pos < LS || e.pos >= NEW_END;
+            engine_render(&e, out + i, 1);
+            wrong += out[i] != s->ch[0][p];
+            if (++p == NEW_END)
+                p = LS;
         }
-        engine_set_loop(&e, LS, NEW_END, false);
-        CHECK(e.loop_end == NEW_END && e.pos == ref.pos && e.pos > NEW_END,
-              "end %s back past the playhead: the playhead is not moved", how);
-
-        /* The rest of that pass, and the jump back to the loop start. */
-        engine_render(&ref, ref_out + n, OLD_END + 8 - n);
-        engine_render(&e, out + n, OLD_END + 8 - n);
-        CHECK(!memcmp(out, ref_out, sizeof out) && out[OLD_END - 1] == s->ch[0][OLD_END - 1] &&
-              out[OLD_END] == s->ch[0][LS],
-              "end %s back: the pass already playing sounds exactly as if untouched, "
-              "up to the old end", how);
-
-        /* From here on every pass has the new length. */
-        engine_render(&e, next, 3 * (NEW_END - LS));
-        int bad = 0;
-        for (int i = 0; i < 3 * (NEW_END - LS); i++)
-            bad += next[i] != s->ch[0][LS + (8 + i) % (NEW_END - LS)];
-        CHECK(bad == 0 && e.wrap_at == NEW_END,
-              "end %s back: the following pass wraps at the new end, and so do the next "
-              "(%d wrong)", how, bad);
+        engine_render(&ref, ref_out, N);
+        apart += memcmp(out, ref_out, sizeof out) != 0;
     }
+    CHECK(moved == 0 && wrong == 0 && outside == 0,
+          "a loop shortened under the playhead, with no fade: a playhead short of the new "
+          "end plays on to it, and one at or past it comes round at once by the new length "
+          "of the loop (%d not so); nothing from past the new end is played (%d frames), and "
+          "what is played is the loop, sample for sample (%d wrong)", moved, outside, wrong);
+    CHECK(apart == 0,
+          "from the moment it is shortened, what comes out is what a note played with the "
+          "short loop from the start gives at that time, sample for sample (%d of %d differ)",
+          apart, (int)(sizeof ats / sizeof ats[0]));
 }
 
 /* Moving the whole loop along the note while it plays, as a drag inside the
@@ -510,17 +503,17 @@ static void test_shift_loop(const Sample *s)
     const float *src = s->ch[0];
     Engine e;
     engine_init(&e, src, NULL, 1, s->frames, s->rate);
-    engine_set_loop(&e, LS, LS + LEN, false);
+    engine_set_loop(&e, LS, LS + LEN);
     engine_play(&e, 0);
     engine_render(&e, out, LS + LEN / 2);
 
     /* Later: dragged there in small steps while the pass plays on. */
     int n = 0;
     for (int d = 20; d <= RIGHT; d += 20) {
-        engine_set_loop(&e, LS + d, LS + LEN + d, true);
+        engine_set_loop(&e, LS + d, LS + LEN + d);
         engine_render(&e, out + n++, 1);
     }
-    engine_set_loop(&e, LS + RIGHT, LS + LEN + RIGHT, false);
+    engine_set_loop(&e, LS + RIGHT, LS + LEN + RIGHT);
     engine_render(&e, out + n, 4 * LEN - n);
     int bad = 0;
     for (int i = 0; i < 4 * LEN; i++) {
@@ -533,30 +526,32 @@ static void test_shift_loop(const Sample *s)
           "a loop moved later while it plays: the pass plays straight on to the moved end, "
           "then the loop repeats where it now is, at the same length (%d wrong)", bad);
 
-    /* Earlier, to end behind the playhead: the pass finishes where it was
-     * heading, then the loop is picked up at its new place. */
-    int64_t at = e.pos, old_end = LS + LEN + RIGHT, ls = LS + RIGHT - LEFT;
-    while (e.pos < ls + LEN + 50) {
+    /* Earlier, to end behind the playhead: the playhead comes round by the
+     * length of the loop each time the loop is taken back from under it, and
+     * so stays inside the loop wherever the loop is moved to. */
+    int64_t ls = LS + RIGHT;
+    while (e.pos < ls + LEN - 50)
         engine_render(&e, out, 1);
-        at = e.pos;
-    }
-    n = 0;
-    for (int d = 20; d <= LEFT; d += 20) {
-        engine_set_loop(&e, LS + RIGHT - d, old_end - d, true);
-        engine_render(&e, out + n++, 1);
-    }
-    engine_set_loop(&e, ls, ls + LEN, false);
-    engine_render(&e, out + n, 4 * LEN - n);
+    int outside = 0, jumps = 0, odd = 0;
     bad = 0;
     for (int i = 0; i < 4 * LEN; i++) {
-        int64_t pos = at + i;
-        if (pos >= old_end)
-            pos = ls + (pos - old_end) % LEN;
-        bad += out[i] != src[pos];
+        if (i < LEFT / 20) {
+            int64_t was = e.pos;
+            ls -= 20;
+            engine_set_loop(&e, ls, ls + LEN);
+            jumps += e.pos != was;
+            odd += e.pos != was && e.pos != was - LEN;
+        }
+        outside += e.pos < ls || e.pos >= ls + LEN;
+        int64_t at = e.pos;
+        engine_render(&e, out + i, 1);
+        bad += out[i] != src[at] || e.pos != (at + 1 < ls + LEN ? at + 1 : ls);
     }
-    CHECK(bad == 0 && e.playing && e.pos >= ls && e.pos < ls + LEN && e.wrap_at == ls + LEN,
-          "a loop moved earlier, to behind the playhead: the pass finishes where it was "
-          "heading, then the loop repeats where it now is (%d wrong)", bad);
+    CHECK(bad == 0 && outside == 0 && jumps == 1 && odd == 0 && ls == LS + RIGHT - LEFT &&
+          e.playing && e.wrap_at == ls + LEN,
+          "a loop moved earlier, to end behind the playhead: the playhead comes round by the "
+          "length of the loop (%d times, %d not so), is never left outside it (%d frames), and "
+          "the loop repeats where it now is (%d wrong)", jumps, odd, outside, bad);
 }
 
 /* How alike the n frames before `end` and the n frames before `into` are,
@@ -578,18 +573,77 @@ static double alike(const float *l, const float *r, int rate, int64_t end, int64
     return fmin(fmax(ab / sqrt(aa * bb), 0), 1);
 }
 
-/* What a pass plays at `pos` when it wraps at `wrap` with a fade of n frames:
- * the note as recorded, except over the last n frames, where the n frames
- * that lead up to `ls` fade in. With like = 1 the two are added as 1 - x and
- * x; the less alike they are, the more both are raised to hold the level. */
-static float faded(const float *src, int64_t pos, int64_t wrap, int64_t n, int64_t ls, double like)
+/* The note between two of its frames, as a glide reads it, worked out here
+ * on its own: on the curve through the four frames around that place (the
+ * one that passes through each of them, with the slope there of the line
+ * between its two neighbours), kept within the range of those four. */
+static float between(const float *src, double pos)
+{
+    int64_t i = (int64_t)floor(pos);
+    double t = pos - (double)i;
+    if (t == 0)
+        return src[i];
+    double p0 = src[i - 1], p1 = src[i], p2 = src[i + 1], p3 = src[i + 2];
+    double m1 = (p2 - p0) / 2, m2 = (p3 - p1) / 2, t2 = t * t, t3 = t2 * t;
+    double v = (2 * t3 - 3 * t2 + 1) * p1 + (t3 - 2 * t2 + t) * m1 + (3 * t2 - 2 * t3) * p2 +
+               (t3 - t2) * m2;
+    return (float)fmin(fmax(v, fmin(fmin(p0, p1), fmin(p2, p3))), fmax(fmax(p0, p1), fmax(p2, p3)));
+}
+
+/* What a pass plays at `pos` when it wraps at `wrap` with a fade of n frames
+ * that glides by `lag`: the note as recorded, except over the last n frames,
+ * where the n frames that lead up to `ls` fade in. With like = 1 the two are
+ * added as 1 - x and x; the less alike they are, the more both are raised to
+ * hold the level. With a lag, the side fading out is read lag * g frames
+ * earlier than where it is and the side fading in lag * (1 - g) frames
+ * later, g going from 0 to 1 over the fade, gently at both ends. */
+static float glided(const float *src, int64_t pos, int64_t wrap, int64_t n, int64_t ls,
+                    int64_t lag, double like)
 {
     int64_t j = pos - (wrap - n);
     if (j < 0)
         return src[pos];
     double x = (double)(j + 1) / (double)(n + 1);
     double lift = 1 / sqrt(1 - 2 * (1 - like) * x * (1 - x));
-    return (float)((1 - x) * lift) * src[pos] + (float)(x * lift) * src[ls - n + j];
+    double g = x * x * (3 - 2 * x);
+    float a = lag ? between(src, (double)pos - (double)lag * g) : src[pos];
+    float b = lag ? between(src, (double)(ls - n + j) + (double)lag * (1 - g)) : src[ls - n + j];
+    return (float)((1 - x) * lift) * a + (float)(x * lift) * b;
+}
+
+/* The same for a fade whose sides are in step, which does not glide. */
+static float faded(const float *src, int64_t pos, int64_t wrap, int64_t n, int64_t ls, double like)
+{
+    return glided(src, pos, wrap, n, ls, 0, like);
+}
+
+/* A fade as the engine is to play it: how far its two sides are out of
+ * step, which is the engine's own finding (test_glide checks it against
+ * loops that are out of step by a known amount), and how alike they are
+ * once in step, worked out here. */
+typedef struct {
+    int64_t wrap, n, ls, lag;
+    double like;
+} Fade;
+
+static Fade fade_at(const Engine *e, int64_t wrap, int64_t n, int64_t ls)
+{
+    Fade f = {wrap, n, ls, engine_fade_lag(e, wrap, ls, n), 1};
+    f.like = alike(e->ch[0], e->channels == 2 ? e->ch[1] : NULL, e->rate, wrap, ls + f.lag, n);
+    return f;
+}
+
+static float fade_play(const float *src, int64_t pos, Fade f)
+{
+    return glided(src, pos, f.wrap, f.n, f.ls, f.lag, f.like);
+}
+
+/* The steepest step a fade may take: that of the recording, at the fastest
+ * a glide plays it, and what the fade itself adds from one frame to the next. */
+static float fade_step(float natural, Fade f)
+{
+    return natural * (float)(1 + 1.5 * (double)llabs(f.lag) / (double)(f.n + 1)) +
+           2.0f / (float)(f.n + 1);
 }
 
 /* The lowest and highest level of v between `from` and `to`, in dB against
@@ -623,7 +677,7 @@ static float max_step(const float *v, int from, int to)
 static void play_loop(Engine *e, const Sample *s, int64_t ls, int64_t le, int64_t fade)
 {
     engine_init(e, s->ch[0], NULL, 1, s->frames, s->rate);
-    engine_set_loop(e, ls, le, false);
+    engine_set_loop(e, ls, le);
     engine_set_fade(e, fade);
     engine_play(e, 0);
 }
@@ -642,7 +696,8 @@ static void test_loop_fade(const Sample *s)
     for (int64_t i = 21000; i < 21200; i++)
         if (src[i - 1] > src[le - 1]) le = i;
     int64_t len = le - ls, n = 441;
-    double like = alike(src, NULL, s->rate, le, ls, n);
+    engine_init(&e, src, NULL, 1, s->frames, s->rate);
+    Fade f = fade_at(&e, le, n, ls);
     float natural = max_step(src, 0, (int)s->frames), jump = fabsf(src[ls] - src[le - 1]);
 
     play_loop(&e, s, ls, le, 0);
@@ -663,14 +718,15 @@ static void test_loop_fade(const Sample *s)
         else if (pos < le - n)
             wrong += out[i] != src[pos];
         else
-            worst = fmax(worst, fabs(out[i] - faded(src, pos, le, n, ls, like)));
+            worst = fmax(worst, fabs(out[i] - fade_play(src, pos, f)));
     }
     CHECK(early == 0, "with a fade the attack and the first pass up to the fade play exactly "
                       "as recorded (%d samples differ)", early);
-    CHECK(wrong == 0 && worst < 1e-6,
+    CHECK(wrong == 0 && worst < 1e-6 && f.lag != 0,
           "each pass plays the loop as recorded, then fades in the stretch before the loop "
-          "start over its last %d samples (%d wrong, off by %.1e)", (int)n, wrong, worst);
-    CHECK(max_step(out, 0, N) <= natural + 2.0f / (float)(n + 1) && e.playing &&
+          "start over its last %d samples, gliding %d samples into step (%d wrong, off by "
+          "%.1e)", (int)n, (int)f.lag, wrong, worst);
+    CHECK(max_step(out, 0, N) <= fade_step(natural, f) && e.playing &&
           e.pos == ls + (N - ls) % len,
           "the faded loop comes round without a click: steepest step %.3f, in the note %.3f",
           max_step(out, 0, N), natural);
@@ -689,18 +745,18 @@ static void test_loop_fade(const Sample *s)
         int64_t a = limits[k].ls, b = limits[k].le, m = limits[k].want;
         play_loop(&e, s, a, b, 441);
         engine_render(&e, out, (int)b + 3 * (int)(b - a));
+        Fade limited = fade_at(&e, b, m, a);
         worst = 0;
         for (int i = 0; i < b + 3 * (b - a); i++) {
             int64_t pos = i < b ? i : a + (i - a) % (b - a);
-            worst = fmax(worst, fabs(out[i] - faded(src, pos, b, m, a,
-                                                    alike(src, NULL, s->rate, b, a, m))));
+            worst = fmax(worst, fabs(out[i] - fade_play(src, pos, limited)));
         }
         CHECK(worst < 1e-6, "a loop from %d to %d fades over %d samples (off by %.1e)",
               (int)a, (int)b, (int)m, worst);
     }
 
     /* Changing the fade while the loop plays. */
-    double like1000 = alike(src, NULL, s->rate, le, ls, 1000);
+    Fade f1000 = fade_at(&e, le, 1000, ls), f200 = fade_at(&e, le, 200, ls);
     play_loop(&e, s, ls, le, n);
     engine_render(&e, out, (int)le - 2000);
     engine_set_fade(&e, 1000);
@@ -708,7 +764,7 @@ static void test_loop_fade(const Sample *s)
     worst = 0;
     for (int i = 0; i < 2000 + len; i++) {
         int64_t pos = i < 2000 ? le - 2000 + i : ls + (i - 2000);
-        worst = fmax(worst, fabs(out[i] - faded(src, pos, le, 1000, ls, like1000)));
+        worst = fmax(worst, fabs(out[i] - fade_play(src, pos, f1000)));
     }
     CHECK(worst < 1e-6 && e.playing && e.pos == ls,
           "a fade set while the loop plays is used from the pass being played, which plays on "
@@ -720,9 +776,7 @@ static void test_loop_fade(const Sample *s)
     worst = 0;
     for (int i = 0; i < 500 + len; i++) {
         int64_t pos = i < 500 ? le - 500 + i : ls + (i - 500);
-        worst = fmax(worst, fabs(out[i] - faded(src, pos, le, i < 500 ? 1000 : 200, ls,
-                                                i < 500 ? like1000
-                                                        : alike(src, NULL, s->rate, le, ls, 200))));
+        worst = fmax(worst, fabs(out[i] - fade_play(src, pos, i < 500 ? f1000 : f200)));
     }
     CHECK(worst < 1e-6 && e.pos == ls,
           "a pass that is already blending finishes its fade; the next pass has the new one "
@@ -734,9 +788,9 @@ static void test_loop_fade(const Sample *s)
     engine_set_fade(&e, 2000);
     engine_render(&e, out, 300);
     worst = 0;
+    Fade f300 = fade_at(&e, le, 300, ls);
     for (int i = 0; i < 300; i++)
-        worst = fmax(worst, fabs(out[i] - faded(src, le - 300 + i, le, 300, ls,
-                                                alike(src, NULL, s->rate, le, ls, 300))));
+        worst = fmax(worst, fabs(out[i] - fade_play(src, le - 300 + i, f300)));
     CHECK(worst < 1e-6 && e.pos == ls,
           "a fade lengthened past the playhead starts where the playhead is (off by %.1e)", worst);
 
@@ -744,15 +798,15 @@ static void test_loop_fade(const Sample *s)
      * was heading, and the loop is where the markers are from then on. */
     engine_set_fade(&e, 1000);
     engine_render(&e, out, (int)len - 600);
-    engine_set_loop(&e, ls + 700, le + 900, true);
-    engine_set_loop(&e, ls + 700, le + 900, false);
+    engine_set_loop(&e, ls + 700, le + 900);
+    engine_set_loop(&e, ls + 700, le + 900);
     CHECK(e.wrap_at == le, "a pass that is blending keeps its end when the end marker moves");
     engine_render(&e, out, 600 + 700 + (int)(le + 900 - (ls + 700)));
+    Fade moved = fade_at(&e, le + 900, 1000, ls + 700);
     worst = 0;
     for (int i = 0; i < 600 + 700 + (le + 900 - (ls + 700)); i++) {
-        float want = i < 600 ? faded(src, le - 600 + i, le, 1000, ls, like1000)
-                             : faded(src, ls + i - 600, le + 900, 1000, ls + 700,
-                                     alike(src, NULL, s->rate, le + 900, ls + 700, 1000));
+        float want = i < 600 ? fade_play(src, le - 600 + i, f1000)
+                             : fade_play(src, ls + i - 600, moved);
         worst = fmax(worst, fabs(out[i] - want));
     }
     CHECK(worst < 1e-6 && e.pos == ls + 700 && e.wrap_at == le + 900,
@@ -761,11 +815,11 @@ static void test_loop_fade(const Sample *s)
 
     /* Both markers moved to before the start it was fading in: the loop must
      * not be left behind. */
-    engine_set_loop(&e, ls, le, false);
+    engine_set_loop(&e, ls, le);
     engine_seek(&e, le - 600);
     engine_render(&e, out, 100);
-    engine_set_loop(&e, 2000, ls, false);
-    engine_set_loop(&e, 2000, 4000, false);
+    engine_set_loop(&e, 2000, ls);
+    engine_set_loop(&e, 2000, 4000);
     engine_render(&e, out, 500 + 4096);
     CHECK(e.playing && e.pos >= 2000 && e.pos < 4000 && e.wrap_at == 4000 &&
           max_step(out, 0, 500 + 4096) <= natural + 2.0f / (float)e.fade_len,
@@ -801,20 +855,20 @@ static void test_loop_fade(const Sample *s)
 
     /* Both channels are faded. */
     static float st[2 * 3000];
-    double both = alike(src, src + 7, s->rate, 2500, 1500, 300);
     engine_init(&e, src, src + 7, 2, s->frames - 7, s->rate);
-    engine_set_loop(&e, 1500, 2500, false);
+    Fade both = fade_at(&e, 2500, 300, 1500);
+    engine_set_loop(&e, 1500, 2500);
     engine_set_fade(&e, 300);
     engine_play(&e, 0);
     engine_render(&e, st, 3000);
     worst = 0;
     for (int i = 0; i < 3000; i++) {
         int64_t pos = i < 2500 ? i : 1500 + (i - 1500) % 1000;
-        worst = fmax(worst, fabs(st[2 * i] - faded(src, pos, 2500, 300, 1500, both)));
-        worst = fmax(worst, fabs(st[2 * i + 1] - faded(src + 7, pos, 2500, 300, 1500, both)));
+        worst = fmax(worst, fabs(st[2 * i] - fade_play(src, pos, both)));
+        worst = fmax(worst, fabs(st[2 * i + 1] - fade_play(src + 7, pos, both)));
     }
-    CHECK(worst < 1e-6, "both channels are faded alike, by how alike the two sides are over both "
-                        "(off by %.1e)", worst);
+    CHECK(worst < 1e-6, "both channels are faded alike, by how far out of step and how alike "
+                        "the two sides are over both (off by %.1e)", worst);
 }
 
 /* The level of a held note must hold through the fade. Adding the two sides
@@ -865,8 +919,8 @@ static void test_fade_level(const Sample *s)
               "than one cycle", phases[k].name, short_like);
 
         for (int n = 168; n <= 4800; n += 4800 - 168) { /* 3.5 ms and 100 ms */
-            engine_set_loop(&e, LS, le, false);
-            engine_set_loop(&q, LS, le, false);
+            engine_set_loop(&e, LS, le);
+            engine_set_loop(&q, LS, le);
             engine_set_fade(&e, n);
             engine_set_fade(&q, n);
             engine_play(&e, 0);
@@ -892,12 +946,14 @@ static void test_fade_level(const Sample *s)
      * once for part of the fade: lifted in full they would go past full
      * scale there, so the lift is held to what there is room for. */
     static float square[FRAMES];
-    for (int i = 0; i < FRAMES; i++)
-        square[i] = i % PERIOD < PERIOD / 2 ? 0.95f : -0.95f;
+    for (int i = 0; i < FRAMES; i++) {
+        int period = i < LS + 16000 ? PERIOD : 331; /* another note by the loop end */
+        square[i] = i % period < period / 2 ? 0.95f : -0.95f;
+    }
     engine_init(&e, square, NULL, 1, FRAMES, RATE);
     int le = LS + TURNS * PERIOD + PERIOD / 4;
     double raw = alike(square, NULL, RATE, le, LS, 4800), held = engine_fade_like(&e, le, LS, 4800);
-    engine_set_loop(&e, LS, le, false);
+    engine_set_loop(&e, LS, le);
     engine_set_fade(&e, 4800);
     engine_play(&e, 0);
     engine_render(&e, out, le);
@@ -907,7 +963,8 @@ static void test_fade_level(const Sample *s)
         plain = fmaxf(plain, fabsf(faded(square, i, le, 4800, LS, 1)));
         full = fmaxf(full, fabsf(faded(square, i, le, 4800, LS, raw)));
     }
-    CHECK(raw < 0.01 && full > 1.3 && held > 0.5 && held < 1 && top > plain && top <= 1.0f,
+    CHECK(raw < 0.01 && full > 1.3 && held > 0.5 && held < 1 && top > plain && top <= 1.0f &&
+          engine_fade_lag(&e, le, LS, 4800) == 0,
           "full-scale sides that pile up in the fade are lifted only as far as full scale "
           "(peak %.3f; %.3f unlifted, %.3f if lifted in full)", top, plain, full);
 
@@ -925,7 +982,7 @@ static void test_fade_level(const Sample *s)
 
     re += 28;
     for (int n = 77; n <= 441; n += 441 - 77) { /* 3.5 ms and 20 ms */
-        engine_set_loop(&e, ls, re, false);
+        engine_set_loop(&e, ls, re);
         engine_set_fade(&e, n);
         engine_play(&e, 0);
         engine_render(&e, out, (int)re + 600);
@@ -1011,6 +1068,816 @@ static void test_held_note(const Sample *s)
           "in the recording %.3f)",
           PASSES, n * 1000.0 / s->rate, (long long)changed,
           (long long)(le - n + PASSES * (len - n)), (long long)off, dip, step, natural);
+}
+
+/* A loop whose end is out of step with its start. Faded as the two lie they
+ * cancel, at worst to silence, and that is a gap each time the loop comes
+ * round; cut from one to the other they click. The fade glides instead. */
+static void test_glide(const Sample *s)
+{
+    enum { RATE = 48000, PERIOD = 240, FRAMES = 3 * RATE, LS = 100 * PERIOD, TURNS = 150, N = 960 };
+    static float tone[FRAMES], quad[FRAMES], out[FRAMES], out_quad[FRAMES];
+    for (int i = 0; i < FRAMES; i++) {
+        tone[i] = 0.5f * (float)sin(2 * M_PI * i / PERIOD);
+        quad[i] = 0.5f * (float)cos(2 * M_PI * i / PERIOD);
+    }
+    Engine e, q;
+    engine_init(&e, tone, NULL, 1, FRAMES, RATE);
+    engine_init(&q, quad, NULL, 1, FRAMES, RATE);
+
+    /* Reading the note between its frames. */
+    static float steps[64];
+    for (int i = 0; i < 64; i++)
+        steps[i] = i < 30 ? -0.95f : i == 30 ? 0.2f : 0.95f;
+    double worst = 0;
+    int exact = 1, kept = 1;
+    for (int i = 0; i < 4000; i++) {
+        double pos = 1000 + i * 0.3137;
+        worst = fmax(worst, fabs(engine_read(tone, FRAMES, pos) - 0.5 * sin(2 * M_PI * pos / PERIOD)));
+        worst = fmax(worst, fabs(engine_read(tone, FRAMES, pos) - between(tone, pos)));
+        exact &= engine_read(tone, FRAMES, (double)(1000 + i)) == tone[1000 + i];
+        float v = engine_read(steps, 64, i * 63.0 / 4000);
+        kept &= v >= -0.95f && v <= 0.95f;
+    }
+    CHECK(worst < 2e-5 && exact && kept && engine_read(steps, 64, -3.5) == steps[0] &&
+          engine_read(steps, 64, 70.25) == steps[63],
+          "the note is read between its frames on a curve through them (%.1e off a pure "
+          "tone), exactly on a frame, never past the levels around, and held at its two ends",
+          worst);
+
+    worst = 0;
+    for (int i = 0; i < 1000; i++) {
+        double x = i / 1000.0, rise = engine_fade_glide(x + 0.001) - engine_fade_glide(x);
+        worst = fmax(worst, fmax(-rise, rise - 0.0015 - 1e-12));
+    }
+    CHECK(worst <= 0 && engine_fade_glide(0) == 0 && engine_fade_glide(1) == 1 &&
+          engine_fade_glide(0.5) == 0.5 && engine_fade_glide(0.001) < 1e-5,
+          "a glide makes up its lag from none to all of it over the fade, setting off and "
+          "arriving gently, and never faster than one and a half times its mean pace");
+
+    /* The same tone on both sides of the loop point, out of step by a known
+     * number of frames. A tone and the same tone a quarter cycle on, played
+     * through the same loop, give the level at every sample. */
+    static const int shifts[] = {0, 1, -1, 7, -33, 60, -60, 119, -119, 120};
+    for (size_t k = 0; k < sizeof shifts / sizeof shifts[0]; k++) {
+        int shift = shifts[k], le = LS + TURNS * PERIOD + shift;
+        int64_t lag = engine_fade_lag(&e, le, LS, N);
+        engine_init(&e, tone, NULL, 1, FRAMES, RATE);
+        engine_init(&q, quad, NULL, 1, FRAMES, RATE);
+        engine_set_loop(&e, LS, le);
+        engine_set_loop(&q, LS, le);
+        engine_set_fade(&e, N);
+        engine_set_fade(&q, N);
+        engine_play(&e, 0);
+        engine_play(&q, 0);
+        engine_render(&e, out, le + 2 * PERIOD);
+        engine_render(&q, out_quad, le + 2 * PERIOD);
+        double lo = 0, hi = 0, dip = 0, off = 0;
+        int changed = 0;
+        for (int i = 0; i < le + 2 * PERIOD; i++) {
+            int pos = i < le ? i : LS + i - le;
+            if (pos < le - N) {
+                changed += out[i] != tone[pos];
+                continue;
+            }
+            double db = 20 * log10(hypot(out[i], out_quad[i]) / 0.5);
+            lo = fmin(lo, db);
+            hi = fmax(hi, db);
+            dip = fmin(dip, 20 * log10(fmax(hypot(faded(tone, i, le, N, LS, 1),
+                                                  faded(quad, i, le, N, LS, 1)), 1e-9) / 0.5));
+            off = fmax(off, fabs(out[i] - glided(tone, i, le, N, LS, lag, 1)));
+        }
+        Fade f = {le, N, LS, lag, 1};
+        float step = max_step(out, 0, le + 2 * PERIOD), natural = max_step(tone, 0, FRAMES);
+        CHECK((lag == shift || (shift == PERIOD / 2 && lag == -shift)) && lo > -0.05 && hi < 0.05 &&
+              off < 1e-6 && changed == 0 && step <= fade_step(natural, f) &&
+              (abs(shift) < PERIOD / 4 || dip < -3) && (shift != PERIOD / 2 || dip < -40),
+              "a tone looped %d samples out of step: the fade glides %d samples, the level "
+              "holds through it (%+.2f to %+.2f dB; faded as the two lie it would dip by "
+              "%.1f dB), nothing clicks (steepest step %.4f, in the tone %.4f) and the note "
+              "is as recorded up to the fade and from the loop start on",
+              shift, (int)lag, lo, hi, -dip, step, natural);
+    }
+
+    /* How far a glide can go is set by the fade: either side is played no
+     * slower than a quarter and no faster than seven quarters of its speed. */
+    int le = LS + TURNS * PERIOD + 40;
+    int64_t near = engine_fade_lag(&e, le, LS, 100), far = engine_fade_lag(&e, le + 80, LS, 100);
+    engine_init(&e, tone, NULL, 1, FRAMES, RATE);
+    engine_set_loop(&e, LS, le + 80);
+    engine_set_fade(&e, 100);
+    engine_play(&e, 0);
+    engine_render(&e, out, le + 80 + PERIOD);
+    float slow = max_step(out, le + 80 - 100, le + 80), natural = max_step(tone, 0, FRAMES);
+    CHECK(near == 40 && llabs(far) == 50 && slow <= natural * 1.75f + 2.0f / 101,
+          "a fade of 100 samples glides 40 samples in full, and of a half cycle of 120 the 50 "
+          "that it can (%d)", (int)far);
+
+    /* Neither side is read from outside the note: a loop that ends where
+     * the note does cannot run on past its end, and one whose fade begins
+     * where the note does cannot start earlier, so both glide the long way
+     * round, 190 samples one way for 50 the other. */
+    int at_end = (int)engine_fade_lag(&e, FRAMES, FRAMES - 16 * PERIOD - 190, N);
+    int at_start = (int)engine_fade_lag(&e, N + 20 * PERIOD - 50, N, N);
+    engine_init(&e, tone, NULL, 1, FRAMES, RATE);
+    engine_set_loop(&e, FRAMES - 16 * PERIOD - 190, FRAMES);
+    engine_set_fade(&e, N);
+    engine_play(&e, FRAMES - 3000);
+    engine_render(&e, out, 3000 + 4030);
+    CHECK(engine_fade_lag(&e, le, LS, 0) == 0 && engine_fade_lag(&e, 400, 5, 5) == 0 &&
+          at_end == 190 && at_start == 190 && e.playing &&
+          max_step(out, 200, 7030) <= natural * 1.75f + 2.0f / (N + 1),
+          "no fade has no glide, nor one with nothing of the note to compare; a loop at "
+          "either end of the note glides within the note (%d and %d samples)", at_end, at_start);
+
+    /* Sides that are not the same wave at all are left as they lie: there
+     * is nowhere to glide to. */
+    static float mixed[FRAMES];
+    unsigned seed = 12345;
+    for (int i = 0; i < FRAMES; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        mixed[i] = i < LS + 16000 ? tone[i]
+                   : i < LS + 60000 ? 0.5f * (float)sin(2 * M_PI * i / 331.0)
+                                    : 0.4f * ((float)(seed >> 8) / 8388608.0f - 1);
+    }
+    Engine m;
+    engine_init(&m, mixed, NULL, 1, FRAMES, RATE);
+    CHECK(engine_fade_lag(&m, LS + 40000, LS, N) == 0 && engine_fade_lag(&m, LS + 40000, LS, 4800) == 0 &&
+          engine_fade_lag(&m, LS + 90000, LS, N) == 0 && engine_fade_lag(&m, LS + 100000, LS + 80000, N) == 0,
+          "a tone against another note, a tone against noise and noise against noise are "
+          "not out of step with each other: no glide");
+
+    /* A full-scale square wave a quarter cycle out of step: gliding does not
+     * take it past the level it has. */
+    static float square[FRAMES];
+    for (int i = 0; i < FRAMES; i++)
+        square[i] = i % PERIOD < PERIOD / 2 ? 0.95f : -0.95f;
+    engine_init(&m, square, NULL, 1, FRAMES, RATE);
+    le = LS + TURNS * PERIOD + PERIOD / 4;
+    engine_set_loop(&m, LS, le);
+    engine_set_fade(&m, 4800);
+    engine_play(&m, 0);
+    engine_render(&m, out, le);
+    float top = 0;
+    for (int i = le - 4800; i < le; i++)
+        top = fmaxf(top, fabsf(out[i]));
+    CHECK(engine_fade_lag(&m, le, LS, 4800) == PERIOD / 4 && top <= 0.95f + 1e-6f,
+          "a full-scale square wave a quarter cycle out of step glides into step without "
+          "passing its own level (peak %.3f)", top);
+
+    /* On the reed, whose cycle is 112.5 samples: the end of a loop that is
+     * in step moved by up to half a cycle either way. */
+    const float *src = s->ch[0];
+    engine_init(&e, src, NULL, 1, s->frames, s->rate);
+    int64_t ls = sample_zero_near(s, 10900, 200, 0, s->frames);
+    int64_t re = sample_zero_near(s, 30500, 200, 0, s->frames);
+    static float straight[FRAMES];
+    static const int moves[] = {-56, -41, -17, -1, 0, 1, 9, 28, 56};
+    natural = max_step(src, 0, (int)s->frames);
+    for (int n = 77; n <= 441; n += 441 - 77) { /* 3.5 ms and 20 ms */
+        int found = 0, held = 0, smooth = 0, total = sizeof moves / sizeof moves[0];
+        double lowest = 0, highest = 0, sag = 0;
+        for (int k = 0; k < total; k++) {
+            int64_t end = re + moves[k];
+            Fade f = fade_at(&e, end, n, ls);
+            engine_set_loop(&e, ls, end);
+            engine_set_fade(&e, n);
+            engine_play(&e, 0);
+            engine_render(&e, out, (int)end + 600);
+            for (int i = 0; i < end + 600; i++)
+                straight[i] = i < end ? faded(src, i, end, n, ls, 1) : src[ls + i - end];
+            double lo, hi, slo, shi;
+            level_range(out, (int)end - n, (int)end, 113, &lo, &hi);
+            level_range(straight, (int)end - n, (int)end, 113, &slo, &shi);
+            /* A fade of 77 samples reaches 39. */
+            int64_t want = llabs(moves[k]) <= (n + 1) / 2 ? moves[k]
+                           : moves[k] < 0 ? -(n + 1) / 2 : (n + 1) / 2;
+            found += f.lag == want || (llabs(moves[k]) == 56 && f.lag == -want);
+            held += lo > -1.25 && hi < 1.0;
+            smooth += max_step(out, (int)end - n - 1, (int)end + 2) <= fade_step(natural, f);
+            lowest = fmin(lowest, lo);
+            highest = fmax(highest, hi);
+            sag = fmin(sag, slo);
+        }
+        CHECK(found == total && held == total && smooth == total && sag < (n == 77 ? -3 : -6),
+              "the reed with its loop end moved up to half a cycle out of step, %s fade: the "
+              "glide is as far as the end was moved in %d of %d, the level holds in %d (%+.2f "
+              "to %+.2f dB; faded as the two lie it would dip to %+.2f dB) and nothing clicks "
+              "in %d", n == 77 ? "3.5 ms" : "20 ms", found, total, held, lowest, highest, sag,
+              smooth);
+    }
+
+    /* Looping turned off, the note stopped or the playhead moved in the
+     * middle of a glide: what was sounding carries on from where the glide
+     * had it. */
+    int64_t end = re + 50;
+    Fade f = fade_at(&e, end, 441, ls);
+    for (int how = 0; how < 3; how++) {
+        play_loop(&e, s, ls, end, 441);
+        engine_render(&e, out, (int)end - 150);
+        if (how == 0)
+            engine_set_loop_on(&e, false);
+        else if (how == 1)
+            engine_stop(&e);
+        else
+            engine_seek(&e, 15000);
+        engine_render(&e, out + end - 150, 1200);
+        float step = max_step(out, (int)end - 300, (int)end + 1050);
+        int back = 1;
+        for (int i = 400; how == 0 && i < 1200; i++)
+            back &= out[end - 150 + i] == src[end - 150 + i];
+        CHECK(f.lag == 50 && step <= natural * 1.75f + 2.0f / (float)e.fade_len && !e.xf_len &&
+              back && e.playing == (how != 1),
+              "%s during a glide does not click (steepest step %.3f, in the note %.3f)%s",
+              how == 0 ? "turning looping off" : how == 1 ? "stopping" : "moving the playhead",
+              step, natural, how == 0 ? ", and the note plays on as recorded" : "");
+    }
+}
+
+/* What the editor is for: a note held while its loop is nudged a sample at a
+ * time, or ten, until it is in tune. The note must sound on through all of
+ * it: no start over from the attack, no gap and no click, whichever way the
+ * loop is out of step on the way. */
+static void test_nudged_note(const Sample *s)
+{
+    enum { PERIOD = 113, BLOCK = 733, MAX = 900000 };
+    static float out[MAX];
+    const float *src = s->ch[0];
+    float natural = max_step(src, 0, (int)s->frames);
+    /* `reach` is how far each marker is taken either way: more than a cycle
+     * for the longer loops, and as far as a loop of one cycle or three can
+     * go and still be that. A fade of 3.5 ms cannot glide the half cycle
+     * the loop is out of step by on the way, and holds the level less well. */
+    static const struct { int cycles; double fade_ms; int reach; double dip; const char *name; } loops[] = {
+        {20, 20, 120, 1.0, "a loop of 20 cycles with a 20 ms fade"},
+        {20, 3.5, 120, 2.0, "a loop of 20 cycles with a 3.5 ms fade"},
+        {147, 20, 120, 1.0, "a loop of 147 cycles with a 20 ms fade"},
+        {3, 20, 60, 1.0, "a loop of 3 cycles, all of it fade"},
+        {1, 20, 20, 1.0, "a loop of one cycle, all of it fade"},
+    };
+    /* Keys held down, as fast as they repeat: the end a sample at a time
+     * and back, then the start, then both ten at a time. Each move lands
+     * wherever the pass happens to be, in a fade as often as not. */
+    static const struct { int end, by; } legs[] = {
+        {1, 1}, {1, -1}, {1, -1}, {1, 1}, {0, -1}, {0, 1}, {0, 1}, {0, -1},
+        {1, 10}, {1, -10}, {0, -10}, {0, 10},
+    };
+    enum { LEGS = sizeof legs / sizeof legs[0] };
+    for (size_t k = 0; k < sizeof loops / sizeof loops[0]; k++) {
+        int64_t ls = sample_zero_near(s, 11000, 200, 0, s->frames), le = ls;
+        for (int i = 0; i < loops[k].cycles; i++)
+            le = sample_zero_step(s, le, 1, 0, s->frames);
+        int64_t fade = (int64_t)lround(loops[k].fade_ms * s->rate / 1000), ls0 = ls, le0 = le;
+        Engine e;
+        play_loop(&e, s, ls, le, fade);
+
+        /* The level the note has where the loop is, a cycle at a time. */
+        double quiet = 1e9, loud = -1e9;
+        for (int64_t at = ls - fade - 200; at < le + 200; at += 7) {
+            double db = level_db(src, at, PERIOD);
+            quiet = fmin(quiet, db);
+            loud = fmax(loud, db);
+        }
+
+        int n = 0, moves = 0, leg = 0, gone = 0, late = 0, stopped = 0, restarts = 0, wraps = 0;
+        int64_t lowest = ls;
+        bool in_loop = false;
+        while (n + BLOCK <= MAX && leg < LEGS) {
+            int64_t before = e.pos;
+            engine_render(&e, out + n, BLOCK);
+            n += BLOCK;
+            stopped += !e.playing;
+            if (e.pos < before) {
+                wraps++;
+                in_loop = true;
+                late += e.wrap_at != e.loop_end; /* the pass begun takes the loop as it is */
+            }
+            restarts += in_loop && e.pos < lowest - fade;
+            if (n < le0 + 2 * BLOCK)
+                continue;
+            if (legs[leg].end)
+                le += legs[leg].by;
+            else
+                ls += legs[leg].by;
+            engine_set_loop(&e, ls, le);
+            if (ls < lowest) lowest = ls;
+            moves++;
+            gone += abs(legs[leg].by);
+            if (gone >= loops[k].reach) {
+                gone = 0;
+                leg++;
+            }
+        }
+        /* Left alone, the loop that was reached goes round as set. */
+        int64_t settle = 3 * (le - ls) + 2 * BLOCK;
+        engine_render(&e, out + n, (int)settle);
+        n += (int)settle;
+
+        double dip = 0, bump = 0;
+        for (int64_t at = le0 + BLOCK; at + PERIOD < n; at += 5) {
+            double db = level_db(out, at, PERIOD);
+            dip = fmax(dip, quiet - db);
+            bump = fmax(bump, db - loud);
+        }
+        float step = max_step(out, 0, n);
+        CHECK(leg == LEGS && stopped == 0 && restarts == 0 && late == 0 && wraps > 5 &&
+              e.playing && e.pos >= ls && e.pos < le && e.loop_start == ls && e.loop_end == le &&
+              e.wrap_at == le && ls == ls0 && le == le0 && dip < loops[k].dip && bump < 1.0 &&
+              step <= natural * 1.75f + 2.0f / (float)(fade + 1),
+              "%s, nudged %d times while it is held: the note sounds on (%d stops), never "
+              "starts over (%d times), every pass takes the loop as it then is (%d of %d did "
+              "not), its level stays within %.2f dB below and %.2f dB above what the note "
+              "has there, and nothing clicks (steepest step %.3f, in the note %.3f)",
+              loops[k].name, moves, stopped, restarts, late, wraps, dip, bump, step, natural);
+    }
+
+    /* A nudge that brings the end back to just ahead of the playhead: the
+     * pass is not brought round on what is left of its fade, nor does it run
+     * on to the end the loop had. It comes round a whole fade on from the
+     * playhead, to as far past the loop start as that is past the new end. */
+    int64_t ls = sample_zero_near(s, 11000, 200, 0, s->frames);
+    int64_t le = sample_zero_near(s, 20000, 200, 0, s->frames);
+    Engine e;
+    play_loop(&e, s, ls, le, 441);
+    engine_render(&e, out, (int)le - 700);
+    engine_set_loop(&e, ls, le - 300);
+    int64_t at = e.wrap_at, to = e.wrap_to;
+    engine_render(&e, out, 700);
+    int whole = e.pos == ls + 300 && e.wrap_at == le - 300 && e.wrap_to == ls &&
+                max_step(out, 0, 700) <= natural + 2.0f / 442;
+    play_loop(&e, s, ls, le, 441);
+    engine_render(&e, out, (int)le - 2000);
+    engine_set_loop(&e, ls, le - 300);
+    CHECK(at == le - 700 + 441 && to == ls + 41 && whole && e.wrap_at == le - 300 &&
+          e.wrap_to == ls,
+          "an end nudged back to less than a fade ahead of the playhead: the pass comes "
+          "round a whole fade on from the playhead, to the place a loop length back; with "
+          "room for the fade it ends at the new end");
+}
+
+/* The pitch of v in Hz, from where it crosses zero going up, placed between
+ * the two samples either side, over the frames from `from` to `to`. */
+static double pitch_hz(const float *v, int64_t from, int64_t to, int rate)
+{
+    double first = -1, last = 0;
+    int cycles = 0;
+    for (int64_t i = from + 1; i < to; i++) {
+        if (!(v[i - 1] < 0 && v[i] >= 0))
+            continue;
+        last = (double)(i - 1) + v[i - 1] / (v[i - 1] - v[i]);
+        if (first < 0)
+            first = last;
+        else
+            cycles++;
+    }
+    return cycles ? cycles * (double)rate / (last - first) : 0;
+}
+
+/* How far the held loop is from the pitch of the recorded note, which the
+ * editor shows while the loop is nudged: it has to be what is heard. */
+static void test_pitch(const Sample *s)
+{
+    enum { RATE = 48000, FRAMES = 3 * RATE, LS = 24000, N = 200000 };
+    static float tone[FRAMES], low[FRAMES], mixed[FRAMES], out[N];
+    const double period = 100.25; /* not a whole number of samples */
+    unsigned seed = 4321;
+    for (int i = 0; i < FRAMES; i++) {
+        seed = seed * 1664525u + 1013904223u;
+        tone[i] = 0.5f * (float)sin(2 * M_PI * i / period);
+        low[i] = 0.5f * (float)sin(2 * M_PI * i / 2400.0);
+        mixed[i] = i < LS + 16000 ? tone[i]
+                   : i < LS + 60000 ? 0.5f * (float)sin(2 * M_PI * i / 331.0)
+                                    : 0.4f * ((float)(seed >> 8) / 8388608.0f - 1);
+    }
+    Engine e;
+    engine_init(&e, tone, NULL, 1, FRAMES, RATE);
+
+    /* A tone whose cycle is 100.25 samples, in loops of 1 to 300 cycles
+     * that are up to half a cycle too long or too short. */
+    static const int cycles[] = {1, 2, 7, 40, 300};
+    double lag_off = 0, cents_off = 0;
+    int told = 0, signs = 0, total = 0;
+    for (size_t k = 0; k < sizeof cycles / sizeof cycles[0]; k++) {
+        for (int d = -49; d <= 49; d += 7) {
+            int len = (int)floor(cycles[k] * period) + d;
+            double lag = 0, cents = 0, want = len - cycles[k] * period;
+            bool ok = engine_loop_lag(&e, LS, LS + len, &lag) &&
+                      engine_loop_cents(&e, LS, LS + len, &cents);
+            total++;
+            told += ok;
+            lag_off = fmax(lag_off, fabs(lag - want));
+            cents_off = fmax(cents_off, fabs(cents - 1200 * log2(cycles[k] * period / len)));
+            signs += ok && (fabs(want) < 0.01 ? fabs(cents) < 0.01 : (cents > 0) == (want < 0));
+        }
+    }
+    CHECK(told == total && signs == total && lag_off < 0.01 && cents_off < 0.05,
+          "a loop of a tone is told to be as far out of step as it is longer or shorter than "
+          "a whole number of cycles, to a fraction of a sample (%.4f samples off at most), "
+          "and sharp when it is shorter, flat when it is longer, by the cents that makes "
+          "(%.3f cents off at most, %d loops)", lag_off, cents_off, total);
+
+    double at_start = 9, plain = 9, far = 9;
+    bool start_ok = engine_loop_lag(&e, 0, 4 * 100 + 13, &at_start);
+    bool end_ok = engine_loop_lag(&e, FRAMES - 813, FRAMES, &plain);
+    Engine l, m;
+    engine_init(&l, low, NULL, 1, FRAMES, RATE);
+    engine_init(&m, mixed, NULL, 1, FRAMES, RATE);
+    CHECK(start_ok && fabs(at_start - (413 - 4 * period)) < 0.01 && end_ok &&
+          fabs(plain - (813 - 8 * period)) < 0.01,
+          "a loop that begins with the note is measured on what follows its two ends, and "
+          "one that ends with the note on what leads up to them (%.3f and %.3f samples)",
+          at_start, plain);
+    CHECK(!engine_loop_lag(&m, LS, LS + 40000, &far) && !engine_loop_lag(&m, LS, LS + 90000, &far) &&
+          !engine_loop_lag(&m, LS + 80000, LS + 100000, &far) &&
+          !engine_loop_lag(&l, LS, LS + 5 * 2400 + 900, &far) && !engine_loop_lag(&e, LS, LS + 1, &far) &&
+          !engine_loop_cents(&m, LS, LS + 40000, &far) && far == 9,
+          "the pitch is not told for a loop whose ends are different notes or noise, nor "
+          "for one further out of step than is looked");
+
+    /* On the reed: what the figure says against the pitch of what is
+     * played, held for several seconds with the fade the editor opens with
+     * and with none. The recorded pitch is that of the note around the loop. */
+    const float *src = s->ch[0];
+    int64_t ls = sample_zero_near(s, 11000, 200, 0, s->frames);
+    static const struct { int cycles, by; } loops[] = {
+        {1, -6}, {1, 0}, {1, 1}, {1, 9}, {3, -11}, {3, 0}, {3, 4}, {10, -30}, {10, -1},
+        {10, 0}, {10, 2}, {10, 25}, {40, -17}, {40, 0}, {40, 33},
+    };
+    double worst = 0, worst_hard = 0, most = 0, least = 1e9;
+    int known = 0, count = sizeof loops / sizeof loops[0];
+    engine_init(&e, src, NULL, 1, s->frames, s->rate);
+    for (int k = 0; k < count; k++) {
+        int64_t le = ls;
+        for (int i = 0; i < loops[k].cycles; i++)
+            le = sample_zero_step(s, le, 1, 0, s->frames);
+        le += loops[k].by;
+        double cents = 0, recorded = pitch_hz(src, ls - 1000, le + 1000, s->rate);
+        known += engine_loop_cents(&e, ls, le, &cents);
+        most = fmax(most, fabs(cents));
+        least = fmin(least, fabs(cents));
+        for (int fade = 441; fade >= 0; fade -= 441) {
+            Engine p;
+            play_loop(&p, s, ls, le, fade);
+            engine_render(&p, out, N);
+            /* A whole number of passes, once the loop has gone round a few times. */
+            int64_t len = le - ls, from = le + 5 * len, passes = (N - 2 - from) / len;
+            double heard = 1200 * log2(pitch_hz(out, from, from + passes * len + 2, s->rate) / recorded);
+            /* With no fade a loop far out of step is a wave with a break in
+             * it, whose crossings do not count its cycles. */
+            if (fade)
+                worst = fmax(worst, fabs(heard - cents));
+            else if (abs(loops[k].by) <= 12)
+                worst_hard = fmax(worst_hard, fabs(heard - cents));
+        }
+    }
+    CHECK(known == count && worst < 0.1 && worst_hard < 0.1 && most > 100 && least < 0.01,
+          "on the reed, held with a 20 ms fade, the pitch that is played is the pitch the "
+          "loop is told to have, from in tune to %.0f cents out (%.3f cents apart at most, "
+          "%d loops), and so it is with no fade (%.3f cents)", most, worst, count, worst_hard);
+}
+
+/* The whole loop nudged along the note while it is held, a sample at a time
+ * or ten: its length does not change, so neither may the pitch that is held,
+ * and a loop that is in step must stay in step on every pass, the one being
+ * played when a key lands included. */
+static void test_slid_note(const Sample *s)
+{
+    enum { CYCLE = 100, FRAMES = 60000, LS = 20000, PRESSES = 1500, PERIOD = 113, BLOCK = 733,
+           MAX = 900000 };
+    static float wave[FRAMES], out[MAX];
+    for (int i = 0; i < FRAMES; i++) {
+        double x = 2 * M_PI * (i % CYCLE) / CYCLE;
+        wave[i] = (float)(0.5 * sin(x) + 0.2 * sin(2 * x + 1) + 0.1 * sin(5 * x));
+    }
+
+    /* A note that is the same cycle over and over. Wherever its loop is
+     * put, a loop of whole cycles plays as the note itself going on: so
+     * nothing at all may be heard of the loop being moved, whenever the keys
+     * land, in a fade or just short of the loop end. */
+    static const struct { int cycles, fade; } held[] = {
+        {20, 441}, {20, 0}, {20, 5}, {3, 441}, {3, 0}, {1, 441}, {1, 0},
+    };
+    static const int keys[] = {-1, 1, -10, 10};
+    unsigned seed = 99;
+    int wrong = 0, bent = 0, halted = 0, resized = 0, passes = 0;
+    float off = 0;
+    for (size_t k = 0; k < sizeof held / sizeof held[0]; k++) {
+        int64_t len = held[k].cycles * CYCLE, ls = LS, t = 0;
+        Engine e;
+        engine_init(&e, wave, NULL, 1, FRAMES, 22050);
+        engine_set_loop(&e, ls, ls + len);
+        engine_set_fade(&e, held[k].fade);
+        engine_play(&e, 0);
+        engine_render(&e, out, (int)(LS + 2 * len));
+        t = LS + 2 * len;
+        int by = 1, run = 0;
+        for (int press = 0; press < PRESSES; press++) {
+            /* A key held for a while, then another. */
+            seed = seed * 1664525u + 1013904223u;
+            if (run-- == 0) {
+                by = keys[(seed >> 24) % 4];
+                run = (int)((seed >> 16) % 30);
+            }
+            if (ls + by < LS / 2 || ls + by > 2 * LS)
+                by = -by;
+            ls += by;
+            engine_set_loop(&e, ls, ls + len);
+            int n = 20 + (int)((seed >> 4) % 780);
+            int64_t before = e.pos;
+            engine_render(&e, out, n);
+            for (int i = 0; i < n; i++) {
+                float d = fabsf(out[i] - wave[(t + i) % CYCLE]);
+                off = fmaxf(off, d);
+                wrong += d > 1e-5f;
+            }
+            t += n;
+            passes += e.pos < before;
+            bent += e.xf_len && e.xf_lag;
+            halted += !e.playing || e.pos < ls - len - held[k].fade - 10;
+            resized += e.loop_end - e.loop_start != len;
+        }
+    }
+    CHECK(wrong == 0 && bent == 0 && halted == 0 && resized == 0 && passes > 2000,
+          "a note of one cycle repeated, held in loops of 1, 3 and 20 cycles while the whole "
+          "loop is nudged along it %d times, a sample or ten at a time, with and without a "
+          "fade: the loop keeps its length, the note sounds on, and what is heard is the note "
+          "going on as if nothing had moved (%d frames differ, by %.6f at most; %d fades "
+          "glide; %d passes)",
+          (int)(PRESSES * sizeof held / sizeof held[0]), wrong, off, bent, passes);
+
+    /* The reed, in a loop that is in tune and in one 17 samples too long,
+     * with the fade the editor opens with and with none. The keys go as
+     * fast as they repeat: on a sample at a time and back, then ten at a
+     * time. The loop that is too long stays as far out of step all the way,
+     * no more and no less. */
+    const float *src = s->ch[0];
+    float natural = max_step(src, 0, (int)s->frames);
+    static const struct { int over, fade; const char *name; } reeds[] = {
+        {0, 441, "in tune, with a 20 ms fade"},
+        {0, 0, "in tune, with no fade"},
+        {17, 441, "17 samples too long, with a 20 ms fade"},
+    };
+    static const struct { int by, times; } legs[] = {{1, 150}, {-1, 300}, {10, 30}, {-10, 15}};
+    for (size_t k = 0; k < sizeof reeds / sizeof reeds[0]; k++) {
+        int64_t ls = sample_zero_near(s, 13275, 200, 0, s->frames), le = ls, ls0 = ls;
+        for (int i = 0; i < 24; i++)
+            le = sample_zero_step(s, le, 1, 0, s->frames);
+        le += reeds[k].over;
+        int64_t len = le - ls, fade = reeds[k].fade;
+        double recorded = pitch_hz(src, ls - 2000, le + 2000, s->rate);
+        Engine e;
+        play_loop(&e, s, ls, le, fade);
+        int n = (int)(le + 45 * len);
+        engine_render(&e, out, n);
+        double cents = 0, first = 0, told_lo = 1e9, told_hi = -1e9;
+        bool told = engine_loop_cents(&e, ls, le, &first);
+        double before = 1200 * log2(pitch_hz(out, le + 4 * len, le + 44 * len + 2, s->rate) / recorded);
+
+        double quiet = 1e9, loud = -1e9;
+        for (int64_t at = ls - 200 - fade - 200; at < le + 200 + 200; at += 7) {
+            double db = level_db(src, at, PERIOD);
+            quiet = fmin(quiet, db);
+            loud = fmax(loud, db);
+        }
+        int stopped = 0, restarts = 0, moves = 0, slid_from = n;
+        int64_t lag_lo = 1 << 20, lag_hi = -(1 << 20), lowest = ls;
+        for (size_t leg = 0; leg < sizeof legs / sizeof legs[0]; leg++) {
+            for (int i = 0; i < legs[leg].times; i++) {
+                ls += legs[leg].by;
+                le += legs[leg].by;
+                engine_set_loop(&e, ls, le);
+                moves++;
+                if (ls < lowest) lowest = ls;
+                told = told && engine_loop_cents(&e, ls, le, &cents);
+                told_lo = fmin(told_lo, cents);
+                told_hi = fmax(told_hi, cents);
+                for (int f = 0; f < BLOCK; f += 7) {
+                    engine_render(&e, out + n, 7);
+                    n += 7;
+                    if (e.xf_len) {
+                        if (e.xf_lag < lag_lo) lag_lo = e.xf_lag;
+                        if (e.xf_lag > lag_hi) lag_hi = e.xf_lag;
+                    }
+                    stopped += !e.playing;
+                    restarts += e.pos < lowest - fade;
+                }
+            }
+        }
+        int slid_to = n;
+        engine_render(&e, out + n, (int)(45 * len));
+        n += (int)(45 * len);
+        double during = 1200 * log2(pitch_hz(out, slid_from, slid_to, s->rate) / recorded);
+        double after = 1200 * log2(pitch_hz(out, n - 40 * len - 2, n, s->rate) / recorded);
+
+        double dip = 0, bump = 0;
+        for (int64_t at = slid_from; at + PERIOD < n; at += 5) {
+            double db = level_db(out, at, PERIOD);
+            dip = fmax(dip, quiet - db);
+            bump = fmax(bump, db - loud);
+        }
+        float step = max_step(out, slid_from, n);
+        if (!fade)
+            lag_lo = lag_hi = 0; /* nothing to glide */
+        CHECK(stopped == 0 && restarts == 0 && e.playing && ls == ls0 && le - ls == len &&
+              e.loop_start == ls && e.loop_end == le && e.pos >= ls && e.pos < le && told &&
+              lag_lo == reeds[k].over && lag_hi == reeds[k].over && told_hi - told_lo < 0.02 &&
+              fabs(told_lo - first) < 0.02 && fabs(before - first) < 0.1 &&
+              fabs(after - first) < 0.1 && fabs(during - first) < 0.3 && dip < 1.0 && bump < 1.0 &&
+              step <= natural * 1.75f + 2.0f / (float)(fade + 1) * (fade > 0),
+              "the reed, held in a loop %s, while the whole loop is nudged %d times: it sounds "
+              "on (%d stops, %d starts over) at the length it had, every fade glides %d to %d "
+              "samples, the pitch told stays put (%+.3f to %+.3f cents) and so does the pitch "
+              "heard (%+.3f before, %+.3f meanwhile, %+.3f after), the level stays within "
+              "%.2f dB below and %.2f dB above, and nothing clicks (steepest step %.3f, in the "
+              "note %.3f)",
+              reeds[k].name, moves, stopped, restarts, (int)lag_lo, (int)lag_hi, told_lo, told_hi,
+              before, during, after, dip, bump, step, natural);
+    }
+
+    /* The pass a key lands in, looked at closely: the loop is taken ten
+     * samples back while the playhead is past where the end now is, or has
+     * less than a fade to go to it. The playhead comes round by the length
+     * of the loop: at once when there is no fade, and with one a whole fade
+     * on from where it is. */
+    Engine e;
+    engine_init(&e, wave, NULL, 1, FRAMES, 22050);
+    engine_set_loop(&e, LS, LS + 2000);
+    engine_play(&e, LS + 1995);
+    engine_render(&e, out, 1);
+    engine_set_loop(&e, LS - 10, LS + 1990);
+    bool hard = e.pos == LS - 4 && e.wrap_at == LS + 1990 && e.wrap_to == LS - 10;
+    engine_set_loop(&e, LS, LS + 2000);
+    engine_set_fade(&e, 441);
+    engine_play(&e, LS + 1500);
+    engine_set_loop(&e, LS - 10, LS + 1990);
+    bool room = e.pos == LS + 1500 && e.wrap_at == LS + 1990 && e.wrap_to == LS - 10;
+    engine_set_loop(&e, LS, LS + 2000);
+    engine_play(&e, LS + 1550);
+    engine_set_loop(&e, LS - 10, LS + 1990);
+    bool faded = e.pos == LS + 1550 && e.wrap_at == LS + 1991 && e.wrap_to == LS - 9;
+    engine_render(&e, out, 441);
+    bool round = e.pos == LS - 9 && e.wrap_at == LS + 1990 && e.wrap_to == LS - 10;
+    CHECK(hard && room && faded && round,
+          "a loop taken back from under the playhead: the playhead comes round by the "
+          "length of the loop, at once with no fade and a whole fade on with one, and the "
+          "next pass goes from the new end to the new start");
+
+    /* A loop not much longer than its fade has little room to come round
+     * into: the pass waits for the loop start to come up, so that it is not
+     * left with a stub of a fade to its next turn. */
+    engine_set_loop(&e, LS, LS + 2000);
+    engine_play(&e, LS + 700);
+    engine_set_loop(&e, LS, LS + 600);
+    bool waits = e.wrap_at == LS + 1200 && e.wrap_to == LS;
+    engine_set_loop(&e, LS, LS + 2000);
+    engine_play(&e, LS + 900);
+    engine_set_loop(&e, LS, LS + 600);
+    bool lands = e.wrap_at == LS + 1341 && e.wrap_to == LS + 141;
+    CHECK(waits && lands,
+          "in a loop of 600 frames with a fade of 441, a playhead brought round lands where "
+          "a whole fade is left to the loop end, or else on the loop start");
+}
+
+/* A loop shortened under a held note, with a fade. The note does not run on
+ * to where the loop ended, and is not cut: a playhead that the new end has
+ * been taken back from under, or to less than a fade ahead of, comes round
+ * with one fade of the usual length, in step when the loop is, and from then
+ * on what comes out is the note and its loop, sample for sample: what a
+ * note played with the short loop from the start gives. */
+static void test_shortened_note(const Sample *s)
+{
+    enum { CYCLE = 100, FRAMES = 60000, MOVES = 4000, N = 8000 };
+    static float wave[FRAMES], out[2 * N], ref_out[N];
+    const float *src = s->ch[0];
+    float natural = max_step(src, 0, (int)s->frames);
+
+    /* The reed, in a loop of 80 cycles cut down to its first 20, with the
+     * playhead at every sort of place in the loop when that is done: with
+     * room for the fade before the new end, with less, past it, and in the
+     * fade of the loop as it was. */
+    int64_t ls = sample_zero_near(s, 11000, 200, 0, s->frames), cut = ls, le;
+    for (int i = 0; i < 20; i++)
+        cut = sample_zero_step(s, cut, 1, 0, s->frames);
+    le = cut;
+    for (int i = 0; i < 60; i++)
+        le = sample_zero_step(s, le, 1, 0, s->frames);
+    static const int fades[] = {441, 77};
+    for (size_t k = 0; k < sizeof fades / sizeof fades[0]; k++) {
+        int64_t n = fades[k], longest = 0, lag = 0;
+        int room = 0, near = 0, past = 0, fading = 0, wrong = 0, apart = 0, stopped = 0,
+            unsettled = 0, steep = 0;
+        for (int64_t off = 0; off < le - ls; off += 53) {
+            Engine e;
+            play_loop(&e, s, ls, le, n);
+            for (int64_t left = le + off; left > 0; left -= N)
+                engine_render(&e, out, (int)(left < N ? left : N));
+            bool blending = e.xf_len != 0;
+            int64_t at = e.pos;
+            engine_set_loop(&e, ls, cut);
+            if (blending) fading++;
+            else if (at + n <= cut) room++;
+            else if (at < cut) near++;
+            else past++;
+            stopped += e.pos != at; /* with a fade the playhead is not moved */
+
+            /* Until the playhead is in the loop with nothing left over. */
+            Fade f = fade_at(&e, e.wrap_at, n, e.wrap_to);
+            bool round = !blending && e.wrap_at != cut;
+            int took = 0;
+            while ((e.xf_len || e.wrap_at != cut || e.pos >= cut) && took < N) {
+                int64_t pos = e.pos;
+                engine_render(&e, out + took, 1);
+                if (round)
+                    wrong += fabsf(out[took] - fade_play(src, pos, f)) > 1e-6f;
+                took++;
+            }
+            unsettled += took == N || e.pos < ls || e.pos + n > cut || e.wrap_to != ls;
+            stopped += !e.playing;
+            if (took > longest) longest = took;
+            if (round && llabs(f.lag) > lag) lag = llabs(f.lag);
+
+            /* A note played with the short loop from the start, at the same place. */
+            Engine ref;
+            play_loop(&ref, s, ls, cut, n);
+            for (int i = 0; i < 2 * cut && (ref.pos != e.pos || ref.xf_len); i++)
+                engine_render(&ref, ref_out, 1);
+            apart += ref.pos != e.pos;
+            engine_render(&e, out + took, N);
+            engine_render(&ref, ref_out, N);
+            apart += memcmp(out + took, ref_out, sizeof ref_out) != 0;
+            steep += max_step(out, 0, took + N) > fade_step(natural, f);
+        }
+        CHECK(room > 20 && near > 3 * (n > 100) && past > 100 && fading > 3 * (n > 100) &&
+              stopped == 0 && unsettled == 0 && longest <= 2 * n &&
+              wrong == 0 && lag == 0 && steep == 0 && apart == 0,
+              "the reed held in a loop of 80 cycles that is cut down to 20, with a %.1f ms "
+              "fade: wherever the playhead is (%d times short of the new end with room for the "
+              "fade, %d with less, %d past it, %d in a fade), the note sounds on and is in the "
+              "short loop within %d frames; it comes round with one fade, in step (out of "
+              "step by %d at most), as a fade there is worked out to play (%d frames differ), "
+              "with no click (%d too steep); from then on it is the note and its loop sample "
+              "for sample, as played with that loop from the start (%d differ)",
+              n * 1000.0 / s->rate, room, near, past, fading, (int)longest, (int)lag, wrong,
+              steep, apart);
+        CHECK(longest < (le - cut) / 4,
+              "it does not run on to where the loop ended: of the %d frames the loop was cut "
+              "by, the playhead goes on for %d at most before it is in the short loop",
+              (int)(le - cut), (int)longest);
+    }
+
+    /* A note that is the same cycle over and over, whose loop is made
+     * shorter and longer by whole cycles at either end, and moved, again and
+     * again. A loop of whole cycles plays as the note itself going on, so
+     * nothing at all may be heard of any of it. */
+    for (int i = 0; i < FRAMES; i++) {
+        double x = 2 * M_PI * (i % CYCLE) / CYCLE;
+        wave[i] = (float)(0.5 * sin(x) + 0.2 * sin(2 * x + 1) + 0.1 * sin(5 * x));
+    }
+    static const int held[] = {441, 0, 5, 3000};
+    unsigned seed = 3;
+    int differ = 0, bent = 0, halted = 0, moves = 0, shorter = 0, passes = 0;
+    for (size_t k = 0; k < sizeof held / sizeof held[0]; k++) {
+        Engine e;
+        engine_init(&e, wave, NULL, 1, FRAMES, 22050);
+        int64_t from = 20000, to = 30000, t = 0;
+        engine_set_loop(&e, from, to);
+        engine_set_fade(&e, held[k]);
+        engine_play(&e, 0);
+        for (int move = 0; move < MOVES; move++) {
+            seed = seed * 1664525u + 1013904223u;
+            int frames = (int)((seed >> 8) % (move ? 800 : 1)) + (move ? 0 : 31000);
+            int64_t before = e.pos;
+            for (int done = 0; done < frames; done += N) {
+                int now = frames - done < N ? frames - done : N;
+                engine_render(&e, out, now);
+                for (int i = 0; i < now; i++)
+                    differ += fabsf(out[i] - wave[(t + i) % CYCLE]) > 1e-5f;
+                t += now;
+            }
+            passes += e.pos < before;
+            bent += e.xf_len && e.xf_lag;
+            halted += !e.playing;
+            seed = seed * 1664525u + 1013904223u;
+            int kind = (int)((seed >> 8) % 6), far = (int)((seed >> 12) % 3);
+            int by = ((seed >> 16) & 1 ? 1 : -1) * CYCLE *
+                     (1 + (int)((seed >> 20) % (far ? 4 : 80)));
+            int64_t a = from + (kind >= 3 ? by : 0), b = to + (kind != 3 ? by : 0);
+            if (a < 2000 || b > FRAMES - 1000 || b - a < CYCLE)
+                continue;
+            shorter += b - a < to - from;
+            from = a;
+            to = b;
+            engine_set_loop(&e, from, to);
+            moves++;
+        }
+    }
+    CHECK(differ == 0 && bent == 0 && halted == 0 && moves > 3 * MOVES && shorter > MOVES &&
+          passes > 500,
+          "a note of one cycle repeated, whose loop is changed %d times while it is held "
+          "(%d times made shorter), by whole cycles, with fades of none to 3000 frames: the "
+          "note sounds on, no fade glides (%d do), and what is heard is the note going on "
+          "as if nothing had been done, sample for sample (%d frames differ; %d passes)",
+          moves, shorter, bent, differ, passes);
 }
 
 /* The match figure worked out the long way, from the frames it says it uses. */
@@ -1158,6 +2025,11 @@ int main(int argc, char **argv)
         test_loop_fade(s);
         test_fade_level(s);
         test_held_note(s);
+        test_glide(s);
+        test_nudged_note(s);
+        test_pitch(s);
+        test_slid_note(s);
+        test_shortened_note(s);
         test_save(s, argv[1]);
     }
     test_formats();

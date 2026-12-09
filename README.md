@@ -3,8 +3,10 @@
 A waveform editor for turning sustained recordings into playable sampled instruments.
 
 Open a recorded note, drag the loop start and end markers over its waveform, and
-listen to the loop repeat while you move them. A fade across the loop point
-brings a held note back round without a click.
+listen to the loop repeat while you move them. Hold the note and nudge either
+marker a sample at a time until the held part is in tune. A fade across the
+loop point brings a held note back round without a click, and without a gap
+while the loop is still out of step.
 
 fixtures/reed.wav is an original mono 22050 Hz sustained reed-like note with an attack and release.
 
@@ -30,12 +32,21 @@ their first two.
   milliseconds is shown beside the marker until you let go, with the
   **match** of that loop under it (see below), which tells whether the cut
   is a clean one. Esc cancels a drag.
-- Moving a marker never cuts the note off. If you drag the End marker back past
-  the playhead, the pass being played runs on to where the end was (shown by a
-  dashed line), jumps back to the loop start there, and the loop has its new
-  length from then on. While you keep dragging, each pass takes the end where
-  the marker is when that pass begins. If you let go with the marker still
-  ahead of the playhead, the current pass ends at the marker.
+- Moving a marker never cuts the note off, and what plays is always the note
+  and the loop as the markers have it. **If you shorten the loop under a held
+  note**, by dragging or nudging the End marker back, the note does not run
+  on to where the loop used to end. While the new end is still ahead of the
+  playhead, the pass being played ends there. If the end is taken back past
+  the playhead, or to less than a loop fade ahead of it, the playhead comes
+  round into the loop there and then: with one fade of the usual length,
+  begun at once, to the place inside the loop that is a whole number of loop
+  lengths back from where it would have got to. A loop whose end is in step
+  with its start is so come round in step, like its own seam, and one that
+  is out of step glides as its seam does. With the fade at 0 the playhead
+  goes to that place at once. From then on what you hear is the note and its
+  loop, sample for sample, as if it had been played with that loop from the
+  start. For the length of that one fade a dashed line shows where the pass
+  comes round.
 - With **Snap to zero crossings** on, a dragged marker is pulled to nearby
   points where the wave crosses zero going upward, which keeps loops free of
   clicks. While you drag, faint ticks (on the zero line and at the top and
@@ -51,13 +62,57 @@ their first two.
   either end of the note rather than being squeezed, and it keeps playing
   while you move it. A click inside the loop, without dragging, still moves
   the playhead. Esc cancels a drag.
-- Left and Right move what you last took hold of, a marker or the whole loop,
-  to the previous or next zero crossing (one sample at a time when snap is
-  off; ten steps with Shift). The whole loop moves by its start and keeps its
-  length. Tab goes round the start marker, the end marker and the whole loop;
-  the one chosen has its line drawn thicker, and the loop is lit up with both
-  lines thick when the keys move all of it. The same figures as for a drag,
-  the match among them, stay up beside it for a few seconds after each press.
+- **Left and Right nudge** what you last took hold of, a marker or the whole
+  loop, **one sample at a time, and ten samples with Shift**. They are for
+  tuning a loop by ear: press Play, take hold of the Start or the End marker
+  (click it, or Tab to it) and nudge it while the note is held, until the held
+  part falls into tune. The keys repeat while held down, and go by samples
+  whether or not snap is on. One sample is the finest step there is: loop
+  points are whole samples. Ctrl+Left and Ctrl+Right go to the previous or
+  next zero crossing instead, and ten crossings with Shift. The whole loop
+  moves by its start and keeps its length. Tab goes round the start marker,
+  the end marker and the whole loop; the one chosen has its line drawn
+  thicker, and the loop is lit up with both lines thick when the keys move
+  all of it. The same figures as for a drag, the match among them, stay up
+  beside it for a few seconds after each press.
+  - The note sounds on through every nudge. The attack is not played again
+    and the loop goes on coming round: a later end is used at once, an
+    earlier one too (see above for an end nudged back to the playhead or past
+    it), and a pass that is already fading into the loop start finishes that
+    fade.
+  - While the keys move it, the readout beside the marker has a line more:
+    **how far the held pitch is from the recorded note, in cents, and whether
+    it is sharp or flat**, as in "Pitch 7.7 cents flat". Flat, the loop is
+    longer than a whole number of cycles of the note: nudge the End marker
+    left or the Start marker right. Sharp, it is shorter: End right or Start
+    left. "Pitch in tune" is shown within a twentieth of a cent, and a dash
+    when the two ends of the loop are not the same wave, so that there is no
+    pitch to tell. The figure is the pitch of what is played, since a loop
+    goes round once in its length, and it is measured on the recording to a
+    fraction of a sample, so it also tells how near the nearest whole sample
+    can get. It stays up with the readout for a few seconds after the last
+    press, and is in the heading of the Loop seam panel at all times.
+  - **To nudge the whole loop along the note while it is held**, press Tab
+    until both marker lines are thick (once, from the End marker), then
+    Left or Right: a sample at a time, ten with Shift. Both ends move
+    together, so the loop keeps its length and the held pitch stays where it
+    is; the pitch line beside the loop stays up while the keys go and shows
+    the same figure all the way. What changes is the stretch of the note
+    that is held, and with it the match. Nothing is heard of the move
+    itself: a loop that is in step stays in step on every pass, the one
+    being played included, which comes round by the length of the loop when
+    a key takes the loop back from under it.
+  - On the way into tune the end of the loop is out of step with its start.
+    It still comes round without a gap and without a click: the fade
+    **glides** (see Fade below), which is heard as a slight bend in the
+    pitch each time round. The bend shrinks with every nudge the right way
+    and is gone when the loop is in tune. "glide … samples" beside the fade
+    box counts the nudges left.
+  - How much one sample does depends on the loop. It moves the seam by a
+    112th of a cycle of the reed, whose cycle is 112.5 samples, and it
+    changes the pitch that a short loop holds by one part in the loop's
+    length: 15 cents for a loop of one cycle of the reed, 1.5 cents for ten
+    cycles, a tenth of a cent for the loop the reed opens with.
 - **Match** tells how well the end of the loop lines up with its start, as a
   percentage. It compares the recording leading up to the loop end with the
   recording leading up to the loop start, sample by sample: 100% when the two
@@ -83,19 +138,47 @@ their first two.
   - The level of the note holds through the fade. When the end of the loop
     and the sound before the loop start are in step, as on a loop set on zero
     crossings of a steady note, one simply goes down as the other comes up and
-    the two add up to the level of either. When they are not in step they
-    partly cancel where they overlap, which would be heard as a dip in the
-    middle of the fade, so both are raised by just what makes up for it: by
-    up to 3 dB in the middle for two sides that have nothing in common. How
-    alike the two sides are is measured on the note itself, over 50 ms or the
-    fade if that is longer. "lift +… dB" beside the box shows how far the
-    middle is raised; nothing is shown when nothing needs raising. The lift
-    is held back where it would take the fade past full scale.
+    the two add up to the level of either.
+  - **Glide.** When they are the same wave out of step, so many samples early
+    or late, as they are while a loop is being nudged into tune, adding them
+    as they lie would make them cancel where they overlap: at worst, half a
+    cycle out, to silence in the middle of the fade, a gap every time the
+    loop comes round. So the fade glides instead. It begins with the sound
+    that fades in taken from that many samples off, where it is in step with
+    the end of the loop, and through the fade plays both of them a little
+    slower or a little faster, together, by just what brings the note to the
+    loop start, exactly, as the fade ends. In place of the gap there is a
+    bend in pitch for the length of the fade: a few cents for a loop one
+    sample out of step with a 20 ms fade, a plain dip or rise in pitch for
+    one that is half a cycle out, nothing at all for a loop that is in step.
+    The level holds through it and nothing clicks. "glide … samples" beside
+    the box says how far out of step the loop is, which is how far the loop
+    end would have to move to be in step (its tooltip says which way, and
+    how the fade is played meanwhile); nothing is shown for a loop that is
+    in step. A loop shorter than the fade is all fade, and then the glide is
+    what gives the held part the pitch that goes with the length of the
+    loop, moving a step with each nudge.
+  - A glide makes up no more than half the length of the fade, which keeps
+    the note from being played slower than a quarter or faster than seven
+    quarters of its speed. A fade much shorter than a cycle of the note
+    cannot bring a loop that is half a cycle out into step: it glides as far
+    as it can and holds the level less well. The 20 ms it starts with
+    reaches half a cycle of any note from about 50 Hz up.
+  - When the two sides are not the same wave at all, there is nowhere to
+    glide to. They partly cancel where they overlap, which would be heard as
+    a dip in the middle of the fade, so both are raised by just what makes up
+    for it: by up to 3 dB in the middle for two sides that have nothing in
+    common. How alike the two sides are is measured on the note itself, over
+    50 ms or the fade if that is longer. "lift +… dB" beside the box shows
+    how far the middle is raised; nothing is shown when nothing needs
+    raising. The lift is held back where it would take the fade past full
+    scale.
   - The part of the waveform that blends is shaded violet, with a solid line
     for the level of the loop as it fades out and a dashed line for what fades
-    in; the lines bow upwards where the two are raised. A violet bar along
-    the top marks the stretch before the loop start that fades in there; it
-    plays unchanged where it is.
+    in; the lines bow upwards where the two are raised, and the shading is
+    marked "fade, gliding" when the fade glides. A violet bar along the top
+    marks the stretch before the loop start that fades in there; it plays
+    unchanged where it is.
   - Change the fade at any time, also while the loop plays: use the − and +
     buttons (hold to keep going), the scroll wheel over the box, or click the
     number and type one, then Enter (Esc puts the old one back). Playback is
@@ -118,10 +201,12 @@ their first two.
   first samples. The faint lines show what the recording itself did next; when
   the two sets of lines lie on top of each other the loop repeats cleanly.
   With a fade, the violet line is what is played up to the seam: the end of
-  the loop giving way to the sound before the loop start.
+  the loop giving way to the sound before the loop start, the two gliding
+  into step when they are not.
   Scroll over the panel to show more or fewer samples. Its heading gives the
-  match of the loop as it stands and the step left at the seam, which a fade
-  brings close to nothing however well the loop matches.
+  match of the loop as it stands, how far the pitch of the held loop is from
+  the recorded note, and the step left at the seam, which a fade brings
+  close to nothing however well the loop matches.
 - **Save As…** (Ctrl+S) writes a WAV with the loop points stored in a standard
   `smpl` chunk, which samplers read. The audio is copied unchanged. Loop points
   already in a file are shown when it is opened.
@@ -131,11 +216,16 @@ their first two.
     make test
 
 runs the core tests (WAV loading and saving, zero-crossing search, the match
-figure, the playback engine, and the reed held through its loop point with a
-short fade) and then drives the real editor in a private headless X display (needs
-Xvfb, xdotool and Python 3): it plays the fixture, drags the markers and the
-whole loop and changes the fade during playback and checks the editor state,
-the audio sent to the output and, where a screenshot can be taken (scrot), the
+figure, the playback engine, the reed held through its loop point with a
+short fade, the glide of a loop that is out of step, a held note whose loop
+is nudged about a thousand times, the pitch figure against the pitch of
+what is played, a held note whose whole loop is nudged along it, and a
+loop shortened under a held note against the same loop played from the
+start) and then drives the real editor in a
+private headless X display (needs Xvfb, xdotool and Python 3): it plays the
+fixture, drags the markers and the whole loop, changes the fade and nudges the
+loop with the arrow keys during playback, and checks the editor state, the
+audio sent to the output and, where a screenshot can be taken (scrot), the
 shading.
 No sound is played during tests.
 
@@ -144,7 +234,7 @@ No sound is played during tests.
 - `src/sample.c` — WAV reading and writing, waveform peaks, zero crossings,
   the match between a loop's end and its start
 - `src/engine.c` — sample playback with a loop that can move while it plays,
-  and the fade across the loop point
+  and the fade across the loop point, with its glide
 - `src/main.c` — the GTK window, drawing and input, SDL audio output
 - `tests/` — core tests and the headless GUI test
 

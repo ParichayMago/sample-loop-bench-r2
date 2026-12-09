@@ -2,7 +2,8 @@
 """Drives the real editor in a private headless display: plays the fixture,
 drags both loop markers and changes the loop fade while it plays, and checks
 that the loop follows. Slides the whole loop along the note and checks the
-match figure shown beside it."""
+match figure shown beside it. Holds the note and nudges its loop with the
+arrow keys, and checks what was heard meanwhile."""
 
 import json
 import math
@@ -19,7 +20,7 @@ import wave
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "build", "loopbench")
 FIXTURE = os.path.join(ROOT, "fixtures", "reed.wav")
-TIME_LIMIT = 120
+TIME_LIMIT = 180
 
 
 class Editor:
@@ -208,31 +209,6 @@ def check(cond, message):
     print("ok   " + message)
 
 
-def follow_loop(out, src, loop_start):
-    """Follows captured output against the note: it must be the note from its
-    first sample, jumping back to the loop start now and then. Returns the
-    output frame where the note starts, the frame where the output stops being
-    that, and the note position before each jump back (the loop ends used)."""
-    def same(i, pos, n=1):
-        return all(abs(out[i + k] - src[pos + k]) < 1e-6 for k in range(n))
-
-    start = next(i for i, v in enumerate(out) if v != 0) - 1
-    i, pos, ends = start, 0, []
-    while i < len(out) - 16:
-        if not same(i, pos):
-            # A jump can hide for a sample or two where both sides are equal.
-            for back in range(4):
-                if same(i - back, loop_start, back + 8):
-                    ends.append(pos - back)
-                    pos = loop_start + back
-                    break
-            else:
-                break
-        i += 1
-        pos += 1
-    return start, i, ends
-
-
 def alike(src, rate, end, into, n):
     """How alike the n samples before `end` and the n before `into` are, from
     0 to 1: their correlation over the fade, or over 50 ms if it is shorter."""
@@ -244,30 +220,82 @@ def alike(src, rate, end, into, n):
     return min(max(sum(x * y for x, y in zip(a, b)) / math.sqrt(aa * bb), 0.0), 1.0)
 
 
-def fade_of(src, rate, loop_start, loop_end, n, straight=False):
-    """What a pass plays over a fade of n samples: the end of the loop going
-    down as the samples before the loop start come up, both raised by what
-    holds the level when the two are not alike. With `straight` they are
-    simply added as one goes down and the other comes up."""
-    like = 1.0 if straight else alike(src, rate, loop_end, loop_start, n)
-    played = []
+def between(src, pos):
+    """The note at a place between two of its samples, as a glide reads it:
+    on the curve through the four samples around, kept within their range."""
+    i = math.floor(pos)
+    t = pos - i
+    if t == 0:
+        return src[i]
+    p0, p1, p2, p3 = src[i - 1:i + 3]
+    v = p1 + 0.5 * t * (p2 - p0 + t * (2 * p0 - 5 * p1 + 4 * p2 - p3
+                                       + t * (3 * (p1 - p2) + p3 - p0)))
+    return min(max(v, min(p0, p1, p2, p3)), max(p0, p1, p2, p3))
+
+
+def fade_of(src, rate, loop_start, loop_end, n, lag=0, straight=False, like=None):
+    """What a pass plays over a fade of n samples, one sample after another:
+    the end of the loop going down as the samples before the loop start come
+    up, both raised by what holds the level when the two are not alike. When
+    the two are `lag` samples out of step the fade glides: it starts with
+    what comes up taken that much later, where it is in step with the loop
+    end, and slides both until what comes up is back in its place as the
+    fade ends. With `straight` the two are simply added as they lie, as one
+    goes down and the other comes up."""
+    if like is None:
+        like = 1.0 if straight else alike(src, rate, loop_end, loop_start + lag, n)
     for j in range(n):
         x = (j + 1) / (n + 1)
         lift = 1 / math.sqrt(1 - 2 * (1 - like) * x * (1 - x))
-        played.append(((1 - x) * src[loop_end - n + j] + x * src[loop_start - n + j]) * lift)
-    return played
+        g = x * x * (3 - 2 * x)
+        a = between(src, loop_end - n + j - lag * g)
+        b = between(src, loop_start - n + j + lag * (1 - g))
+        yield ((1 - x) * a + x * b) * lift
 
 
-def follow_faded(out, src, rate, loop_start, loop_end):
+def follow_faded(out, src, rate, loop_start, loop_end, lag=0):
     """Follows captured output of a loop that is faded: it must be the note
     from its first sample, exactly, up to where a pass starts to fade; from
     there to the loop end it must be the fade of that length; then it carries
-    on from the loop start. Returns the output frame where the note starts,
-    the frame where the output stops being that, and for each pass the
-    length of its fade, the step in the output where it comes round and the
-    output frame where its fade starts."""
+    on from the loop start. `lag` is how far the editor says the loop end is
+    out of step: a fade glides by that much, give or take a sample, or by
+    less when it is too short to (a fade glides no further than half its
+    length). Returns the output frame where the note starts, the frame where
+    the output stops being that, for each pass the length of its fade, the
+    step in the output where it comes round and the output frame where its
+    fade starts, and for each length of fade the glide that was heard."""
+    likes, fades, glided = {}, {}, {}
+
+    def glides(n):
+        reach = (n + 1) // 2
+        tried = []
+        for g in (lag, max(-reach, min(reach, lag)), lag - 1, lag + 1, lag - 2, lag + 2, 0):
+            if abs(g) <= reach and g not in tried:
+                tried.append(g)
+        return tried
+
+    def matching(n, i0):
+        """How many samples of a fade of n samples the output from i0 on is."""
+        def same(fade):
+            return next((j for j, v in enumerate(fade)
+                         if i0 + j >= len(out) or abs(out[i0 + j] - v) >= 1e-5), n)
+
+        if n in fades:
+            return same(fades[n])
+        best = 0
+        for g in glides(n):  # the glide that was heard is the one the fade matches with
+            if (n, g) not in likes:
+                likes[n, g] = alike(src, rate, loop_end, loop_start + g, n)
+            got = same(fade_of(src, rate, loop_start, loop_end, n, g, like=likes[n, g]))
+            best = max(best, got)
+            if got == n:
+                fades[n] = list(fade_of(src, rate, loop_start, loop_end, n, g, like=likes[n, g]))
+                glided[n] = g
+                break
+        return best
+
     start = next(i for i, v in enumerate(out) if v != 0) - 1
-    i, pos, passes, fades = start, 0, [], {}
+    i, pos, passes = start, 0, []
     while i < len(out) - 16:
         if pos == loop_end:
             passes.append((0, abs(out[i] - out[i - 1]), i))
@@ -283,17 +311,14 @@ def follow_faded(out, src, rate, loop_start, loop_end):
             n, i0 = loop_end - pos + back, i - back
             if n > loop_start:
                 continue
-            if n not in fades:
-                fades[n] = fade_of(src, rate, loop_start, loop_end, n)
-            same = next((j for j, v in enumerate(fades[n])
-                         if i0 + j >= len(out) or abs(out[i0 + j] - v) >= 1e-5), n)
+            same = matching(n, i0)
             best = max(best, (i0 + same, same == n, i0))
         i, whole, i0 = best
         if not whole:
             break
         n, pos = i - i0, loop_start
         passes.append((n, abs(out[i] - out[i - 1]), i0))
-    return start, i, passes
+    return start, i, passes, glided
 
 
 def level_range(v, start, end, period):
@@ -340,15 +365,21 @@ def test_audio_stream(data):
         fade = int(rate * 0.005)
         out = stop_and_capture(ed)
 
-    start, i, ends = follow_loop(out, src, ls)
+    start, i, jumps = follow_note(out, src, ls)
     last = max(k for k, v in enumerate(out) if v != 0)
     check(i - start > 3.0 * rate and last - i < fade,
           "the audio output is the note and its loop, sample for sample, with no cut "
           "when the end is pulled back (%.1f s)" % ((i - start) / rate))
+    ends = [left for left, to in jumps if to == ls]
     check(len(ends) >= 8 and ends[0] == le and le2 in ends and ends[-1] == le3
           and ends.index(le2) < ends.index(le3) and all(le3 <= e <= le2 for e in ends),
           "the output loops at the end marker and follows it out and back (%d, %d, %d)"
           % (le, le2, le3))
+    brought = [(left, to) for left, to in jumps if to != ls]
+    check(all(ls < to < left <= le2 and whole_loops(data, ls, left, to) for left, to in brought),
+          "pulled back past the playhead, the end brings the playhead round by the length "
+          "the loop then has, so that the loop still comes round in step (%d times)"
+          % len(brought))
 
 
 def test_loop_fade(data):
@@ -368,13 +399,13 @@ def test_loop_fade(data):
         check(s["fade_ms"] == 20 and s["fade_frames"] == frames(20) and not s["fade_typing"],
               "a note opens with a 20 ms loop fade, and the keyboard stays with the editor")
 
-        check(s["fade_like"] > 0.99 and s["fade_note"] == "",
+        check(s["fade_like"] > 0.99 and s["fade_lag"] == 0 and s["fade_note"] == "",
               "the loop it opens with, on zero crossings, has both sides of its fade in step "
-              "(%.3f alike), so nothing is raised" % s["fade_like"])
+              "(%.3f alike), so the fade neither glides nor is raised" % s["fade_like"])
 
         # A loop that starts on a zero crossing and ends a quarter of a cycle
         # past one: it jumps at its seam, and its two sides are out of step,
-        # so that added straight they would sag in the middle of the fade.
+        # so that added as they lie they would sag in the middle of the fade.
         period = 113
         want_start = next(i for i in range(int(0.60 * rate), len(src)) if is_rising_zero(data, i))
         want_end = next(i for i in range(int(0.95 * rate), len(src))
@@ -387,12 +418,15 @@ def test_loop_fade(data):
         check(ls == want_start and abs(le - want_end) <= 2 and jump > 3 * natural,
               "the test loop jumps hard at its seam (%.2f, %.0f times the steepest step in the "
               "note)" % (jump, jump / natural))
-        lift = 10 * math.log10(2 / (1 + s["fade_like"]))
-        check(s["fade_like"] < 0.25 and abs(s["fade_like"] - alike(src, rate, le, ls, frames(20))) < 1e-4
-              and s["fade_note"] == "lift +%.1f dB" % lift,
-              "its two sides are out of step (%.2f alike), and the editor says how far it "
-              "raises the middle of the fade to hold the level (%s)"
-              % (s["fade_like"], s["fade_note"]))
+        lag = s["fade_lag"]
+        crossing = max(i for i in range(le) if is_rising_zero(data, i))
+        check(alike(src, rate, le, ls, frames(20)) < 0.25 and abs(lag - (le - crossing)) <= 1
+              and s["fade_like"] > 0.99
+              and abs(s["fade_like"] - alike(src, rate, le, ls + lag, frames(20))) < 1e-4
+              and s["fade_note"] == "glide %d samples" % lag,
+              "its two sides are out of step as they lie (%.2f alike): the editor says how far "
+              "the fade glides to bring them into step (%s), where they are %.3f alike"
+              % (alike(src, rate, le, ls, frames(20)), s["fade_note"], s["fade_like"]))
 
         ed.key("space")
         s = ed.wait(lambda st: st["blend"][0] > 0, "a pass to start fading")
@@ -494,12 +528,17 @@ def test_loop_fade(data):
     if out is None:
         print("skip faded audio check: this SDL build cannot capture audio to a file")
         return
-    start, i, passes = follow_faded(out, src, rate, ls, le)
+    start, i, passes, glided = follow_faded(out, src, rate, ls, le, lag)
     last = max(k for k, v in enumerate(out) if v != 0)
     lens = [n for n, step, at in passes]
     check(lens[:1] == [frames(20)],
           "the attack and the note up to the fade come out sample for sample; the fade then "
           "covers the last 20 ms before the loop end")
+    check(glided[frames(20)] == lag and len(glided) >= 5
+          and all(abs(g - lag) <= 1 for n, g in glided.items() if n >= 2 * lag),
+          "every fade glides the %d samples the loop end is out of step by, give or take one "
+          "(fades of %s samples)"
+          % (lag, ", ".join("%d: %d" % (n, glided[n]) for n in sorted(glided))))
     check(i - start > 4.0 * rate and last - i < int(rate * 0.005),
           "all that was played is the note, its loop and the fade across the loop point, "
           "without a gap (%.1f s, %d passes)" % ((i - start) / rate, len(passes)))
@@ -526,11 +565,12 @@ def test_loop_fade(data):
     n = frames(60)
     at = next(at for k, step, at in passes if k == n)
     lo, hi = level_range(out, at, at + n, period)
-    straight = src[:le - n] + fade_of(src, rate, ls, le, n, straight=True) + src[ls:ls + 3 * period]
+    straight = (src[:le - n] + list(fade_of(src, rate, ls, le, n, straight=True))
+                + src[ls:ls + 3 * period])
     dip, _ = level_range(straight, le - n, le, period)
     check(dip < -2.5 and lo > dip + 1.5 and lo > -1.25 and hi < 1.5,
           "the level of the note holds through the fade (%+.2f to %+.2f dB of the level either "
-          "side; with one side just going down as the other comes up it would dip to %+.2f dB)"
+          "side; with the two sides added as they lie it would dip to %+.2f dB)"
           % (lo, hi, dip))
 
 
@@ -605,14 +645,22 @@ def test_shift_loop(data):
         at = s["loop_start"]
         ed.key("Right")
         s = ed.state()
-        nxt = next(i for i in range(at + 1, total) if is_rising_zero(data, i))
-        check(loop(s) == (nxt, nxt + length),
-              "Right moves the whole loop to the next zero crossing, length unchanged")
+        check(loop(s) == (at + 1, at + 1 + length),
+              "Right moves the whole loop one sample on, length unchanged, snap or no snap")
         ed.key("shift+Left")
+        s = ed.state()
+        check(loop(s) == (at - 9, at - 9 + length),
+              "Shift+Left moves it ten samples back, length unchanged")
+        ed.key("ctrl+Right")
+        s = ed.state()
+        nxt = next(i for i in range(at - 8, total) if is_rising_zero(data, i))
+        check(loop(s) == (nxt, nxt + length),
+              "Ctrl+Right moves it to the next zero crossing, length unchanged")
+        ed.key("ctrl+shift+Left")
         s = ed.state()
         back = [i for i in range(nxt - 1, 0, -1) if is_rising_zero(data, i)][9]
         check(loop(s) == (back, back + length),
-              "Shift+Left moves it ten crossings back, length unchanged")
+              "Ctrl+Shift+Left moves it ten crossings back, length unchanged")
 
         # Held with Shift, the drag is free of the zero crossings.
         target = s["loop_start"] + 3000
@@ -632,12 +680,15 @@ def test_shift_loop(data):
         first = next(i for i in range(total) if is_rising_zero(data, i))
         check(loop(s) == (first, first + length), "dragged past the start of the note, the loop "
               "stops on the first zero crossing with its length intact")
-        ed.key("Left")
+        ed.key("ctrl+Left")
         check(loop(ed.state()) == (first, first + length),
-              "and the arrow key does not push it further")
+              "and Ctrl+Left, with no crossing before it, does not push it further")
         ed.drag(ed.frame_x(first) + 20, s["wave"][0] + 2, y, shift=True)
         s = ed.state()
         check(loop(s) == (0, length), "with Shift it goes right up to the start of the note")
+        ed.key("Left")
+        ed.key("shift+Left")
+        check(loop(ed.state()) == (0, length), "where the arrow keys do not push it further")
         x0 = ed.frame_x(s["loop_end"]) - 20
         ed.drag(x0, s["wave"][0] + s["wave"][2] - 2, y, shift=True)
         s = ed.state()
@@ -871,10 +922,51 @@ def test_snap_tick(data):
         check(s["loop_end"] == prev, "the tick disappears on release and the marker stays put")
 
 
-def test_finish_pass(data):
-    """Shortening the loop past the playhead leaves the pass being played
-    alone; the loop wraps at its new end from the following pass on. Checked
-    in the editor's state and in the audio it sends out."""
+def follow_note(out, src, lowest):
+    """Follows captured output against the note: it must be the note from its
+    first sample, sample for sample, going back now and then to an earlier
+    place in the note, none before `lowest`. Returns the output frame where
+    the note starts, the frame where the output stops being that, and for
+    each time it went back the place it left and the place it went to."""
+    def same(i, pos, n=1):
+        return all(abs(out[i + k] - src[pos + k]) < 1e-6 for k in range(n))
+
+    start = next(i for i, v in enumerate(out) if v != 0) - 1
+    i, pos, jumps = start, 0, []
+    while i < len(out) - 64:
+        if not same(i, pos):
+            # A jump can hide for a sample or two where both sides are equal:
+            # it is taken to be as early as what was heard allows.
+            found = [(back, to) for back in (3, 2, 1, 0) for to in range(lowest, pos - back)
+                     if same(i - back, to) and same(i - back, to, back + 48)]
+            if not found:
+                break
+            back, to = found[0]
+            jumps.append((pos - back, to))
+            pos = to + back
+        i += 1
+        pos += 1
+    return start, i, jumps
+
+
+def whole_loops(data, loop_start, left, to):
+    """Whether going back from `left` to `to` is going back by a whole number
+    of lengths of a loop from loop_start to a zero crossing, which is where a
+    dragged end marker snaps to."""
+    return any((left - to) % k == 0 and is_rising_zero(data, loop_start + (left - to) // k)
+               for k in range(1, 40))
+
+
+def test_shorten_held(data):
+    """Shortening the loop under a held note: the note does not run on to
+    where the loop ended. A playhead the end is taken back from under comes
+    round into the loop as it now is, in step, and what is heard from then
+    on is the note and its loop. Checked in the editor's state and in the
+    audio it sends out, for an end dragged back with no fade, where every
+    sample heard can be told, and for one stepped back with the keys through
+    the fade the editor opens with."""
+    src = [x / 32768.0 for x in data]
+    natural = max(abs(src[i] - src[i - 1]) for i in range(1, len(src)))
     with Editor(capture_audio=True) as ed:
         rate = ed.state()["rate"]
         captured = ed.state()["audio"] == "disk"
@@ -891,48 +983,500 @@ def test_finish_pass(data):
                 "the playhead to get well into the loop")
         new_end = ed.drag_marker("end", int(0.4 * rate), steps=14)["loop_end"]
         s = ed.state()
-        check(s["playing"] and new_end < 0.45 * rate < s["pos"] < old_end
-              and s["wrap_at"] == old_end,
-              "with the end dragged back past the playhead, the pass plays on (playhead %.2f s, "
-              "end marker %.2f s)" % (s["pos"] / rate, new_end / rate))
-
-        prev, deadline = s["pos"], time.time() + 3
-        while True:
-            st = ed.state()
-            if not st["playing"] or time.time() > deadline:
-                raise AssertionError("the pass did not finish: %r" % st)
-            if st["pos"] < prev:
-                break
-            prev = st["pos"]
-            time.sleep(0.01)
-        check(prev > old_end - 0.2 * rate and ls <= st["pos"] < new_end,
-              "it runs on to the old end (%.2f s) before jumping back to the loop start"
-              % (old_end / rate))
-
-        wraps, prev, deadline = 0, st["pos"], time.time() + 1.2
+        check(s["playing"] and ls <= s["pos"] < new_end < 0.45 * rate
+              and s["wrap_at"] == new_end,
+              "with the end dragged back past the playhead, the note plays on inside the "
+              "loop as it now is (playhead %.2f s, end marker %.2f s)"
+              % (s["pos"] / rate, new_end / rate))
+        wraps, prev, deadline = 0, s["pos"], time.time() + 1.2
         while time.time() < deadline:
             st = ed.state()
             if not (st["playing"] and ls <= st["pos"] < new_end and st["wrap_at"] == new_end):
-                raise AssertionError("the new loop length was not taken: %r" % st)
+                raise AssertionError("the playhead left the shortened loop: %r" % st)
             wraps += st["pos"] < prev
             prev = st["pos"]
             time.sleep(0.02)
-        check(wraps >= 2, "from then on the loop has its new length (%d wraps)" % wraps)
+        check(wraps >= 2, "and goes round it from then on (%d wraps)" % wraps)
+        out = stop_and_capture(ed) if captured else None
+
+    if out is None:
+        print("skip shortened-loop audio check: this SDL build cannot capture audio to a file")
+    else:
+        # What was heard: the note from its attack, sample for sample, and
+        # every time it went back it went back in step.
+        start, i, jumps = follow_note(out, src, ls)
+        last = max(k for k, v in enumerate(out) if v != 0)
+        check(last - i < int(rate * 0.005) and len(jumps) >= 4,
+              "every sample heard is a sample of the note, in the order the note has them "
+              "but for %d times that it goes back" % len(jumps))
+        furthest = max(left for left, to in jumps)
+        check(furthest < 0.9 * rate < old_end,
+              "the note never runs on to where the loop ended (%.2f s): it gets no further "
+              "than %.2f s" % (old_end / rate, furthest / rate))
+
+        early = [j for j in jumps if j != (new_end, ls)]
+        check(1 <= len(early) <= 14 and all(ls <= to < left and whole_loops(data, ls, left, to)
+                                             for left, to in early),
+              "where the marker was dragged back past the playhead, the playhead came round "
+              "by the length the loop then had, or a whole number of them: %s"
+              % ", ".join("%.3f s to %.3f s" % (left / rate, to / rate) for left, to in early))
+        settled = jumps[len(early):]
+        step = max(abs(out[k] - out[k - 1]) for k in range(start + 1, i))
+        check(len(settled) >= 3 and set(settled) == {(new_end, ls)}
+              and jumps[:len(early)] == early and step <= natural * 1.5,
+              "from then on it is the loop as it was left, from its end (%.2f s) to its "
+              "start, %d times; nothing clicks on the way (steepest step %.3f, in the note "
+              "%.3f)" % (new_end / rate, len(settled), step, natural))
+
+    # With the fade the editor opens with, and the end taken back by the keys.
+    period = 113
+    with Editor(capture_audio=True) as ed:
+        s = ed.state()
+        rate, fade = s["rate"], s["fade_frames"]
+        captured = s["audio"] == "disk"
+        ed.xdo("mousemove", round(ed.frame_x(1000)), round(ed.wave_y(0.3)))
+        ed.drag_marker("start", int(0.2 * rate))
+        s = ed.drag_marker("end", int(1.8 * rate))
+        ls, old_end = s["loop_start"], s["loop_end"]
+        ed.key("space")
+        ed.wait(lambda st: st["playing"] and 0.5 * rate < st["pos"] < 0.65 * rate,
+                "the playhead to get well into the loop")
+        keys = subprocess.Popen(["xdotool", "key", "--delay", "30"] + ["ctrl+shift+Left"] * 16,
+                                env=ed.env, stdout=subprocess.DEVNULL)
+        seen = []
+        while keys.poll() is None:
+            seen.append(ed.state())
+            time.sleep(0.01)
+        s = ed.wait(lambda st: st["loop_end"] <= old_end - 150 * period and st["pos"] < st["loop_end"]
+                    and st["wrap_at"] == st["loop_end"], "the playhead to be in the shortened loop")
+        new_end = s["loop_end"]
+        seen.append(s)
+        passed = [st for st in seen if st["pos"] >= st["loop_end"]]
+        check(is_rising_zero(data, new_end) and all(st["playing"] for st in seen)
+              and max(st["pos"] for st in seen) < old_end - 0.2 * rate
+              and all(st["pos"] - st["loop_end"] < 2 * fade + 0.03 * rate for st in passed),
+              "the end stepped back ten zero crossings at a time, 16 times, past the playhead: "
+              "the note is held, never gets near where the loop ended (%.2f s; it gets to "
+              "%.2f s) and is back inside the loop within two fades whenever the end passes it"
+              % (old_end / rate, max(st["pos"] for st in seen) / rate))
+        prev, wraps, deadline = s["pos"], 0, time.time() + 2.0
+        while time.time() < deadline:
+            st = ed.state()
+            if not (st["playing"] and ls <= st["pos"] < new_end and st["wrap_at"] == new_end):
+                raise AssertionError("the playhead left the shortened loop: %r" % st)
+            wraps += st["pos"] < prev
+            prev = st["pos"]
+            time.sleep(0.02)
+        check(wraps >= 2, "and it goes round the loop as it was left (%d wraps)" % wraps)
         out = stop_and_capture(ed) if captured else None
 
     if out is None:
         print("skip shortened-loop audio check: this SDL build cannot capture audio to a file")
         return
-    # What was heard: the note from its attack straight through to the old
-    # end, untouched by the shortening, then the loop at its new length.
-    start, i, ends = follow_loop(out, [x / 32768.0 for x in data], ls)
+    start = next(k for k, v in enumerate(out) if v != 0) - 1
     last = max(k for k, v in enumerate(out) if v != 0)
-    check(ends[:1] == [old_end] and last - i < int(rate * 0.005),
-          "the pass playing when the loop was shortened is heard whole, up to the old end "
-          "(%.2f s, sample for sample)" % (old_end / rate))
-    check(len(ends) >= 4 and set(ends[1:]) == {new_end},
-          "the following pass, and every one after, wraps at the new end (%.2f s, %d passes)"
-          % (new_end / rate, len(ends) - 1))
+    there = levels(src, ls - fade - period, old_end + period, period)
+    heard = levels(out, start + ls, last - int(0.01 * rate) - period, period)
+    dip, bump = min(there) - min(heard), max(heard) - max(there)
+    step = max(abs(out[k] - out[k - 1]) for k in range(start + 1, last + 1))
+    check(dip < 1.0 and bump < 1.0 and step <= natural * 1.75 + 2.0 / (fade + 1),
+          "the note is heard without a gap or a cut as the loop is shortened under it (its "
+          "level stays within %.2f dB below and %.2f dB above what the note has there; "
+          "steepest step %.3f, in the note %.3f)" % (max(dip, 0), max(bump, 0), step, natural))
+    # The last passes: each begins on the loop start and is the loop as
+    # recorded, sample for sample, up to its fade.
+    body = new_end - ls - fade
+    tail = last - int(0.01 * rate)
+    begins = [k for k in range(tail - 3 * (new_end - ls), tail - body)
+              if all(abs(out[k + m] - src[ls + m]) < 1e-6 for m in range(64))]
+    check(len(begins) >= 2 and all(abs(out[k + m] - src[ls + m]) < 1e-6
+                                   for k in begins for m in range(body))
+          and all(b - a == new_end - ls for a, b in zip(begins, begins[1:])),
+          "and what is left playing is the loop as recorded, sample for sample between its "
+          "fades, coming round every %d samples" % (new_end - ls))
+
+
+def pitch_of(v, start, end, rate):
+    """The pitch of v between two frames, in Hz, from where it crosses zero
+    going up, placed between the two samples either side."""
+    at = [i - 1 + v[i - 1] / (v[i - 1] - v[i])
+          for i in range(start + 1, end) if v[i - 1] < 0 <= v[i]]
+    return (len(at) - 1) * rate / (at[-1] - at[0])
+
+
+def levels(v, a, b, period):
+    """The level of v in dB over the `period` frames from each frame in
+    a..b on."""
+    acc = sum(x * x for x in v[a:a + period])
+    found = []
+    for i in range(a, b):
+        found.append(10 * math.log10(max(acc, 1e-12) / period))
+        acc += v[i + period] * v[i + period] - v[i] * v[i]
+    return found
+
+
+def shown_pitch(text):
+    """The cents a pitch readout shows, above zero for sharp, and None for
+    one that shows none."""
+    words = text.split()
+    if words == ["Pitch", "in", "tune"]:
+        return 0.0
+    if len(words) == 4 and words[0] == "Pitch" and words[2] == "cents":
+        return float(words[1]) * {"sharp": 1, "flat": -1}[words[3]]
+    return None
+
+
+def test_nudge_held(data):
+    """A held note whose loop is nudged with the arrow keys until it is in
+    tune: a sample at a time, ten with Shift, snap on all the while. Beside
+    the marker the editor shows how far the held pitch is from the recorded
+    note, sharp or flat. Checked in the editor's state and in the audio it
+    sends out: the note sounds on, never starts over, and comes round every
+    time without a gap or a click, however far out of step the loop is on
+    the way; and what is heard has the pitch that is shown."""
+    src = [x / 32768.0 for x in data]
+    natural = max(abs(src[i] - src[i - 1]) for i in range(1, len(src)))
+    period = 113
+    cycle = 112.5  # the reed's, in samples
+
+    def cents_of(st):
+        """How far a loop of this length is from a whole number of cycles
+        of the reed, in cents: sharp when it is shorter."""
+        length = st["loop_end"] - st["loop_start"]
+        return 1200 * math.log2(round(length / cycle) * cycle / length)
+
+    def pitch_right(st, shown=True):
+        """The editor's figure is that of the loop, and is shown as it is."""
+        beside = shown_pitch(st["readout_pitch"])
+        return (st["pitch"] is not None and abs(st["pitch"] - cents_of(st)) < 0.2
+                and (beside is not None and abs(beside - st["pitch"]) < 0.051 if shown
+                     else st["readout_pitch"] == ""))
+    with Editor(capture_audio=True) as ed:
+        s = ed.state()
+        rate = s["rate"]
+        captured = s["audio"] == "disk"
+        fade = s["fade_frames"]
+
+        # A loop of an eighth of a second on zero crossings, which comes
+        # round often enough to be heard at every place the keys take it to.
+        ed.xdo("mousemove", round(ed.frame_x(s["frames"] // 2)), round(ed.wave_y(0.3)))
+        ed.drag_marker("end", int(0.725 * rate))
+        s = ed.drag_marker("start", int(0.60 * rate))
+        s = ed.drag_marker("end", s["loop_end"])  # the end marker is the one the keys move
+        ls, le = s["loop_start"], s["loop_end"]
+        check(is_rising_zero(data, ls) and is_rising_zero(data, le) and s["active"] == "end"
+              and s["fade_lag"] == 0 and s["fade_note"] == "" and fade == round(0.02 * rate),
+              "a loop of %d ms on zero crossings is in step: its 20 ms fade does not glide"
+              % ((le - ls) * 1000 // rate))
+        ed.xdo("mousemove", round(ed.frame_x(le)), round(ed.wave_y()))
+        ed.xdo("mousedown", 1)
+        try:
+            held_by_mouse = ed.wait(lambda st: st["readout"] != "", "the readout of a drag")
+        finally:
+            ed.xdo("mouseup", 1)
+        check(pitch_right(held_by_mouse, shown=False) and abs(held_by_mouse["pitch"]) < 1,
+              "the loop is within a cent of the recorded note (%+.2f cents); a marker held "
+              "by the mouse does not show the pitch beside it" % held_by_mouse["pitch"])
+
+        ed.key("space")
+        ed.wait(lambda st: st["playing"] and st["pos"] > ls + (le - ls) // 2,
+                "the note to be held in its loop")
+        watch = {"stopped": False, "low": ls, "wraps": 0, "prev": 0}
+
+        def look():
+            st = ed.state()
+            watch["stopped"] |= not st["playing"]
+            watch["low"] = min(watch["low"], st["pos"])
+            watch["wraps"] += st["pos"] < watch["prev"]
+            watch["prev"] = st["pos"]
+            return st
+
+        def listen(seconds):
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                look()
+                time.sleep(0.02)
+            return look()
+
+        def held(n):
+            """Presses a key n times as fast as a held key repeats."""
+            return ["--delay", "30"] + n
+
+        listen(0.4)
+        ed.key("Right")
+        s = look()
+        check((s["loop_start"], s["loop_end"]) == (ls, le + 1) and s["playing"]
+              and s["snap_hint"] == -1 and not is_rising_zero(data, le + 1),
+              "with the note held and snap on, Right moves the loop end one sample on")
+        check(s["fade_lag"] == 1 and s["fade_note"] == "glide 1 sample"
+              and s["readout"] == "Loop %.2f ms" % ((le + 1 - ls) * 1000.0 / rate),
+              "the loop is now a sample out of step, and the editor says its fade glides by "
+              "that (%s)" % s["fade_note"])
+        check(pitch_right(s) and -2 < s["pitch"] < -0.3 and s["readout_pitch"].endswith(" cents flat"),
+              "beside the marker it says how far the held pitch now is from the recorded "
+              "note, and which way (%s, for a loop of %d samples made one longer)"
+              % (s["readout_pitch"], le - ls))
+
+        ed.xdo("key", *held(["Right"] * 39))
+        s = ed.wait(lambda st: st["loop_end"] == le + 40, "the end to follow the key held down")
+        check(s["playing"] and s["fade_lag"] == 40 and s["fade_note"] == "glide 40 samples",
+              "held down, the key takes the end 40 samples on, a sample at a time; the fade "
+              "glides as far")
+        check(pitch_right(s) and s["pitch"] < -20 and s["readout_pitch"].endswith(" cents flat"),
+              "the pitch shown follows the key: %s, with the glide count still beside the "
+              "fade box" % s["readout_pitch"])
+        listen(0.5)
+
+        ed.key("shift+Right")
+        ed.key("shift+Right")
+        s = look()
+        check(s["loop_end"] == le + 60 and s["playing"] and s["fade_lag"] in (-52, -53)
+              and s["fade_note"] == "glide %d samples" % -s["fade_lag"],
+              "Shift+Right moves it ten samples at a time; past half a cycle out of step, "
+              "the fade glides the other, shorter way (%d samples)" % s["fade_lag"])
+        check(pitch_right(s) and s["pitch"] > 20 and s["readout_pitch"].endswith(" cents sharp"),
+              "and the held pitch is then sharp of the recorded note, not flat (%s)"
+              % s["readout_pitch"])
+        listen(0.5)
+
+        ed.key("ctrl+Right")
+        s = look()
+        over = s["loop_end"] - (le + 60)
+        check(is_rising_zero(data, s["loop_end"]) and s["loop_end"] - le in (period - 1, period)
+              and abs(s["fade_lag"]) <= 1 and s["playing"],
+              "Ctrl+Right takes it to the next zero crossing, a cycle on from where it "
+              "began and in step again")
+        ed.xdo("key", *held(["shift+Left"] * (over // 10) + ["Left"] * (over % 10)))
+        s = ed.wait(lambda st: st["loop_end"] == le + 60, "the end to go back where it was")
+        listen(0.3)
+
+        # The loop start, in the same way.
+        ed.key("Tab")
+        ed.key("Tab")
+        check(ed.state()["active"] == "start", "Tab chooses the start marker for the keys")
+        ed.xdo("key", *held(["Left"] * 12))
+        ed.wait(lambda st: st["loop_start"] == ls - 12, "the start to follow the key held down")
+        ed.key("shift+Left")
+        s = look()
+        check((s["loop_start"], s["loop_end"]) == (ls - 22, le + 60) and s["playing"]
+              and s["fade_lag"] in (-30, -31),
+              "Left moves the loop start a sample at a time and Shift+Left ten, while the "
+              "note is held (the loop is now %d samples out of step)" % s["fade_lag"])
+        listen(0.5)
+
+        # Into tune: on by ear, here by the figure, until the glide is gone.
+        out_of_tune = s["match"]
+        ed.xdo("key", *held(["Left"] * -s["fade_lag"]))
+        s = ed.wait(lambda st: st["loop_start"] == ls - 22 + s["fade_lag"],
+                    "the start to be nudged into step")
+        check(abs(s["fade_lag"]) <= 1 and s["match"] > 0.9 > out_of_tune and s["playing"],
+              "nudged that many samples further, the loop is in step: no glide is left, and "
+              "its match is %.0f%% (it was %.0f%%)" % (s["match"] * 100, out_of_tune * 100))
+        check(pitch_right(s) and abs(s["pitch"]) < 1,
+              "and the pitch shown has come back to the recorded note (%s)" % s["readout_pitch"])
+        final = (s["loop_start"], s["loop_end"])
+        in_tune = s["pitch"]
+        s = listen(0.8)
+        check(not watch["stopped"] and watch["low"] >= final[0] - fade and watch["wraps"] >= 8
+              and final[0] <= s["pos"] < final[1] and s["wrap_at"] == final[1],
+              "the note was held all the while (%d times round seen, playhead never before "
+              "%.3f s) and goes round the loop as it now is"
+              % (watch["wraps"], watch["low"] / rate))
+        out = stop_and_capture(ed) if captured else None
+
+    if out is None:
+        print("skip nudged-note audio check: this SDL build cannot capture audio to a file")
+        return
+    start = next(i for i, v in enumerate(out) if v != 0) - 1
+    last = max(k for k, v in enumerate(out) if v != 0)
+    first_fade = start + le - fade
+    check(all(abs(out[start + k] - src[k]) < 1e-6 for k in range(le - fade)),
+          "what was heard begins with the attack and the note up to the loop's first fade, "
+          "sample for sample")
+
+    # The level of the note, a cycle at a time, from the first fade to where
+    # it was stopped, against the level the recording has where the loop was.
+    there = levels(src, final[0] - fade - period, le + 2 * period, period)
+    heard = levels(out, first_fade - period, last - int(0.01 * rate) - period, period)
+    dip, bump = min(there) - min(heard), max(heard) - max(there)
+    check(len(heard) > 4 * rate and dip < 1.0 and bump < 1.0,
+          "the note sounds on for the %.1f s it is held, with no gap where the loop comes "
+          "round and no start over: its level never falls more than %.2f dB below, nor "
+          "rises more than %.2f dB above, the level the note has there"
+          % (len(heard) / rate, max(dip, 0), max(bump, 0)))
+    step = max(abs(out[i] - out[i - 1]) for i in range(start + 1, last + 1))
+    check(step <= natural * 1.75 + 2.0 / (fade + 1),
+          "and nothing clicks, at the loop point or when a key is pressed (steepest step "
+          "%.3f, in the note %.3f)" % (step, natural))
+    # The loop as it was left, over the last passes before the note was stopped.
+    length = final[1] - final[0]
+    recorded = pitch_of(src, final[0] - 1000, final[1] + 1000, rate)
+    heard = 1200 * math.log2(pitch_of(out, last - int(0.01 * rate) - 4 * length,
+                                      last - int(0.01 * rate), rate) / recorded)
+    check(abs(heard - in_tune) < 0.3,
+          "the held part ends up at the pitch the editor shows for it: %+.2f cents from the "
+          "recorded note as heard, %+.2f as shown" % (heard, in_tune))
+
+
+def test_slide_held(data):
+    """A held note whose whole loop is nudged along the note with the arrow
+    keys, a sample at a time and ten with Shift, to hear where it sits best.
+    The loop keeps its length, so the pitch that is held stays where it was:
+    the figure beside the loop says so all the while the keys go, for a loop
+    that is in tune and for one that is not. Checked in the editor's state
+    and in the audio it sends out."""
+    src = [x / 32768.0 for x in data]
+    natural = max(abs(src[i] - src[i - 1]) for i in range(1, len(src)))
+    period = 113
+    with Editor(capture_audio=True) as ed:
+        s = ed.state()
+        rate = s["rate"]
+        captured = s["audio"] == "disk"
+        fade = s["fade_frames"]
+
+        ed.xdo("mousemove", round(ed.frame_x(s["frames"] // 2)), round(ed.wave_y(0.3)))
+        ed.drag_marker("end", int(0.725 * rate))
+        s = ed.drag_marker("start", int(0.60 * rate))
+        s = ed.drag_marker("end", s["loop_end"])
+        ls, le = s["loop_start"], s["loop_end"]
+        length = le - ls
+        ed.key("space")
+        ed.wait(lambda st: st["playing"] and st["pos"] > ls + length // 2,
+                "the note to be held in its loop")
+        watch = {"stopped": False, "low": ls, "wraps": 0, "prev": 0}
+
+        def look():
+            st = ed.state()
+            watch["stopped"] |= not st["playing"]
+            watch["low"] = min(watch["low"], st["pos"])
+            watch["wraps"] += st["pos"] < watch["prev"]
+            watch["prev"] = st["pos"]
+            return st
+
+        def listen(seconds):
+            deadline = time.time() + seconds
+            while time.time() < deadline:
+                look()
+                time.sleep(0.02)
+            return look()
+
+        def hold(key, times):
+            """Holds a key down for that many repeats, and returns what the
+            editor showed from its first press on."""
+            at = look()["loop_start"], look()["loop_end"]
+            keys = subprocess.Popen(["xdotool", "key", "--delay", "30"] + [key] * times,
+                                    env=ed.env, stdout=subprocess.DEVNULL)
+            seen = []
+            while keys.poll() is None:
+                st = look()
+                if seen or (st["loop_start"], st["loop_end"]) != at:
+                    seen.append(st)
+                time.sleep(0.02)
+            time.sleep(0.15)
+            seen.append(look())
+            return seen
+
+        def where(st):
+            return "Loop %.2f ms from %.4f s" % (length * 1000.0 / rate, st["loop_start"] / rate)
+
+        def steady(seen, pitch, text, glide):
+            """All the while: the same length, the same pitch, shown beside
+            the loop, and the same glide count beside the fade box."""
+            return all(st["loop_end"] - st["loop_start"] == length and st["playing"]
+                       and st["active"] == "loop" and st["readout"] == where(st)
+                       and st["pitch"] is not None and abs(st["pitch"] - pitch) < 0.02
+                       and st["readout_pitch"] == text and st["fade_note"] == glide
+                       for st in seen)
+
+        # The whole loop is what the keys move once Tab has gone on from
+        # the end marker to it.
+        ed.key("Tab")
+        s = listen(0.3)
+        in_tune = s["pitch"]
+        check(s["active"] == "loop" and (s["loop_start"], s["loop_end"]) == (ls, le)
+              and s["readout"] == "" and abs(in_tune) < 1,
+              "with the note held, Tab chooses the whole loop for the arrow keys and moves "
+              "nothing (the loop is %+.3f cents from the recorded note)" % in_tune)
+        ed.key("Right")
+        s = look()
+        check((s["loop_start"], s["loop_end"]) == (ls + 1, le + 1) and s["snap_hint"] == -1
+              and steady([s], in_tune, "Pitch in tune", ""),
+              "Right moves both ends of the loop one sample on, snap on or not, and beside "
+              "the loop it says where it now starts and that the held pitch is as it was (%s, %s)"
+              % (s["readout"], s["readout_pitch"]))
+        seen = hold("Right", 59)
+        s = seen[-1]
+        check(s["loop_start"] == ls + 60 and len({st["loop_start"] for st in seen}) > 10
+              and steady(seen, in_tune, "Pitch in tune", ""),
+              "held down, the key takes the loop 60 samples along a sample at a time: the "
+              "length never changes, the note sounds on, and the pitch line stays up and stays "
+              "put all the while (seen at %d places)" % len({st["loop_start"] for st in seen}))
+        seen = hold("shift+Left", 9)
+        s = seen[-1]
+        check(s["loop_start"] == ls - 30 and steady(seen, in_tune, "Pitch in tune", ""),
+              "Shift+Left takes it back ten samples at a time, with the same length and the "
+              "same pitch")
+        seen = hold("shift+Right", 3)
+        check(seen[-1]["loop_start"] == ls, "and Shift+Right on again, to where it began")
+        listen(0.3)
+
+        # A loop that is out of tune stays as far out, wherever it is put.
+        ed.key("Tab")
+        ed.key("Tab")
+        s = hold("Right", 17)[-1]
+        flat, text, glide = s["pitch"], s["readout_pitch"], s["fade_note"]
+        length = le + 17 - ls
+        check(s["active"] == "end" and s["loop_end"] == le + 17 and -12 < flat < -10
+              and shown_pitch(text) is not None and abs(shown_pitch(text) - flat) < 0.051
+              and glide == "glide 17 samples",
+              "the end marker nudged 17 samples on makes the loop flat (%s, %s)" % (text, glide))
+        ed.key("Tab")
+        seen = hold("Left", 40) + hold("shift+Right", 9) + hold("shift+Left", 5)
+        s = seen[-1]
+        check(s["loop_start"] == ls and len({st["loop_start"] for st in seen}) > 10
+              and steady(seen, flat, text, glide),
+              "the whole of that loop nudged back and forth along the note: it stays %s "
+              "throughout, and its fade goes on gliding the same 17 samples" % text[6:])
+        s = listen(1.0)
+        check(s["readout_pitch"] == text and s["readout"] == where(s),
+              "a second after the last key the pitch line is still up beside the loop")
+        s = ed.wait(lambda st: st["readout"] == "" and st["readout_pitch"] == "",
+                    "the readout to go once the keys are left alone", timeout=4)
+        check(s["pitch"] is not None and abs(s["pitch"] - flat) < 0.02,
+              "it goes a few seconds after the last key; the seam panel goes on showing "
+              "the pitch")
+        s = listen(1.3)
+        check(not watch["stopped"] and watch["low"] >= ls - 30 - fade and watch["wraps"] >= 20
+              and ls <= s["pos"] < le + 17 and s["wrap_at"] == le + 17,
+              "the note was held all the while (%d times round seen, playhead never before "
+              "%.3f s) and goes round the loop where it now is"
+              % (watch["wraps"], watch["low"] / rate))
+        out = stop_and_capture(ed) if captured else None
+
+    if out is None:
+        print("skip slid-loop audio check: this SDL build cannot capture audio to a file")
+        return
+    start = next(i for i, v in enumerate(out) if v != 0) - 1
+    last = max(k for k, v in enumerate(out) if v != 0)
+    check(all(abs(out[start + k] - src[k]) < 1e-6 for k in range(le - fade)),
+          "what was heard begins with the attack and the note up to the loop's first fade, "
+          "sample for sample")
+    there = levels(src, ls - 30 - fade - period, le + 77 + 2 * period, period)
+    heard = levels(out, start + le - fade - period, last - int(0.01 * rate) - period, period)
+    dip, bump = min(there) - min(heard), max(heard) - max(there)
+    step = max(abs(out[i] - out[i - 1]) for i in range(start + 1, last + 1))
+    check(len(heard) > 6 * rate and dip < 1.0 and bump < 1.0
+          and step <= natural * 1.75 + 2.0 / (fade + 1),
+          "the note sounds on for the %.1f s the loop is moved under it, with no gap and no "
+          "start over (its level stays within %.2f dB below and %.2f dB above what the note "
+          "has there), and nothing clicks (steepest step %.3f, in the note %.3f)"
+          % (len(heard) / rate, max(dip, 0), max(bump, 0), step, natural))
+    recorded = pitch_of(src, ls - 1000, le + 1000, rate)
+    heard = 1200 * math.log2(pitch_of(out, last - int(0.01 * rate) - 8 * length,
+                                      last - int(0.01 * rate), rate) / recorded)
+    check(abs(heard - flat) < 0.3,
+          "the held part ends at the pitch shown for it all along: %+.2f cents from the "
+          "recorded note as heard, %+.2f as shown" % (heard, flat))
 
 
 def test_length_readout(data):
@@ -1012,8 +1556,10 @@ def test_length_readout(data):
 def main():
     data = read_mono(FIXTURE)
     test_audio_stream(data)
-    test_finish_pass(data)
+    test_shorten_held(data)
     test_loop_fade(data)
+    test_nudge_held(data)
+    test_slide_held(data)
     test_shift_loop(data)
     test_match_readout(data)
     test_snap_tick(data)
@@ -1071,13 +1617,18 @@ def main():
             time.sleep(0.02)
         check(True, "the playhead then stays inside the shortened loop")
 
-        # Arrow keys step the last-touched marker to the next zero crossing.
+        # Arrow keys step the last-touched marker: a sample at a time, and
+        # with Ctrl to the next zero crossing.
         before = ed.state()["loop_end"]
         ed.key("Right")
         after = ed.state()["loop_end"]
+        check(after == before + 1, "Right arrow steps the loop end one sample on")
+        before = after
+        ed.key("ctrl+Right")
+        after = ed.state()["loop_end"]
         check(after > before and is_rising_zero(data, after)
               and not any(is_rising_zero(data, i) for i in range(before + 1, after)),
-              "Right arrow steps the loop end to the next zero crossing")
+              "Ctrl+Right steps the loop end to the next zero crossing")
 
         # Shift places a marker freely, off the zero crossings.
         target = after + 2000
