@@ -22,7 +22,7 @@ import wave
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 APP = os.path.join(ROOT, "build", "loopbench")
 FIXTURE = os.path.join(ROOT, "fixtures", "reed.wav")
-TIME_LIMIT = 240
+TIME_LIMIT = 300
 
 
 class Editor:
@@ -2242,10 +2242,123 @@ def test_key_range(data):
           % (len(notes[3]) / rate, up - down))
 
 
+def test_shorten_under_key(data):
+    """The loop end pulled back with the mouse, past the playhead, while a
+    key is held: the note must go on sounding, cleanly, round the loop as it
+    now is, for as long as the key is down. Checked in the editor's state
+    and in the audio it sends out: on the root key with no fade, where every
+    sample heard can be told, and a fifth above it with a fade, for its
+    level, its steepest step, its pitch and the loop it is left going round."""
+    src = [x / 32768.0 for x in data]
+    natural = max(abs(src[i] - src[i - 1]) for i in range(1, len(src)))
+    period = 113
+    played = []
+    with Editor(capture_audio=True) as ed:
+        s = ed.state()
+        rate = s["rate"]
+        capture = s["audio"] == "disk"
+        for name, note, fade_ms in (("comma", 55, 0), ("w", 62, 20)):
+            ed.set_fade(fade_ms)
+            ed.xdo("mousemove", round(ed.frame_x(1000)), round(ed.wave_y(0.3)))
+            ed.drag_marker("start", int(0.2 * rate))
+            s = ed.drag_marker("end", int(1.8 * rate))
+            ls, old_end = s["loop_start"], s["loop_end"]
+            ed.xdo("keydown", name)
+            before = ed.wait(lambda st: st["held"] == [note] and st["voices"] == 1
+                             and 0.5 * rate < st["note_pos"] < 0.8 * rate,
+                             "the held note to get well into the loop")
+            new_end = ed.drag_marker("end", int(0.4 * rate), steps=14)["loop_end"]
+            seen, deadline = [], time.time() + 1.5
+            while time.time() < deadline:
+                seen.append(ed.state())
+                time.sleep(0.03)
+            wraps = sum(b["note_pos"] < a["note_pos"] for a, b in zip(seen, seen[1:]))
+            check(ls < new_end < 0.45 * rate < before["note_pos"]
+                  and all(st["held"] == [note] and st["voices"] == 1 and st["note"] == note
+                          and st["loop_end"] == new_end and ls <= st["note_pos"] < new_end
+                          and st["status"].startswith("Playing") for st in seen)
+                  and wraps >= 3,
+                  "with %s held and the loop end pulled back past the playhead (from %.2f s "
+                  "to %.2f s, the note at %.2f s), the note plays on round the loop as it now "
+                  "is (%d times in 1.5 s)" % ("the root key" if note == 55 else "a fifth above",
+                                              old_end / rate, new_end / rate,
+                                              before["note_pos"] / rate, wraps))
+            ed.xdo("keyup", name)
+            ed.wait(lambda st: st["voices"] == 0 and st["held"] == [], "the note to die away")
+            played.append((ls, old_end, new_end, seen[-1]["fade_frames"]))
+            time.sleep(0.3)
+        ed.app.terminate()
+        ed.app.wait(timeout=5)
+        out = ed.captured_audio() if capture else None
+
+    if out is None:
+        print("skip held-key audio checks: this SDL build cannot capture audio to a file")
+        return
+    notes = [out[a:b] for a, b in sounds(out, rate)]
+    check(len(notes) == 2 and all(len(v) > 1.5 * rate for v in notes),
+          "each note sounded without a break from when its key went down until it was let "
+          "go (%s)" % ", ".join("%.2f s" % (len(v) / rate) for v in notes))
+    release = int(0.06 * rate)
+
+    # The root key, no fade: every sample heard is a sample of the note, and
+    # every time it went back it went back in step.
+    ls, old_end, new_end, fade = played[0]
+    whole = [0.0] + list(notes[0])
+    start, i, jumps = follow_note(whole, src, ls)
+    check(len(whole) - i <= release + 70 and len(jumps) >= 4,
+          "on the root key every sample heard, until the key is let go, is a sample of the "
+          "note, in the order the note has them but for %d times that it goes back"
+          % len(jumps))
+    early = [j for j in jumps if j != (new_end, ls)]
+    furthest = max(left for left, to in jumps)
+    check(1 <= len(early) <= 14 and jumps[:len(early)] == early
+          and all(ls <= to < left and whole_loops(data, ls, left, to) for left, to in early)
+          and furthest < old_end - 0.2 * rate,
+          "where the end was pulled back past it the note came round by the length the loop "
+          "then had, or a whole number of them (%s), and never ran on to where the loop "
+          "ended" % ", ".join("%.3f s to %.3f s" % (left / rate, to / rate) for left, to in early))
+    settled = jumps[len(early):]
+    step = max(abs(whole[k] - whole[k - 1]) for k in range(1, i))
+    check(len(settled) >= 3 and set(settled) == {(new_end, ls)} and step <= natural * 1.5,
+          "from then on it is the loop as it was left, %d times round; nothing clicks on the "
+          "way (steepest step %.3f, in the note %.3f)" % (len(settled), step, natural))
+
+    # A fifth above, with the fade: no gap, no cut, still a fifth above, and
+    # left going round the short loop.
+    ls, old_end, new_end, fade = played[1]
+    fifth, ratio = notes[1], 2 ** (7 / 12)
+    cycle = round(period / ratio)
+    last = len(fifth) - release - int(0.01 * rate)
+    there = levels(src, ls - fade - period, old_end + period, period)
+    heard = levels(fifth, int(ls / ratio) + cycle, last - 2 * cycle, cycle)
+    dip, bump = min(there) - min(heard), max(heard) - max(there)
+    step = max(abs(fifth[k] - fifth[k - 1]) for k in range(1, last))
+    check(fade > 400 and dip < 1.0 and bump < 1.0
+          and step <= ratio * (natural * 1.75 + 2.0 / (fade + 1)),
+          "a fifth above, with a %.0f ms fade, the note is heard without a gap or a cut as "
+          "the loop is shortened under it (its level stays within %.2f dB below and %.2f dB "
+          "above what the note has there; steepest step %.3f, in the note at that speed "
+          "%.3f)" % (fade * 1000 / rate, max(dip, 0), max(bump, 0), step, natural * ratio))
+    tail = int(0.5 * rate)
+    cents = 1200 * math.log2(pitch_of(fifth, last - tail, last, rate)
+                             / pitch_of(whole, i - tail, i, rate))
+    check(abs(cents - 700) < 2.0,
+          "it is still a fifth above the root key's note: %.2f cents" % cents)
+    turn = (new_end - ls) / ratio
+    begin = last - 2 * math.ceil(turn) - 64
+    peak = max(abs(v) for v in fifth[begin:last])
+    worst = max(abs(fifth[k] - sped_up(fifth, k + turn)) for k in range(begin, begin + int(turn), 5))
+    check(worst < 0.001 * peak,
+          "and is left going round the loop as it now is: what is heard comes again every "
+          "%.1f samples, the length of the short loop at that speed, within %.3f%% of its peak"
+          % (turn, 100 * worst / peak))
+
+
 def main():
     data = read_mono(FIXTURE)
     test_keyboard(data)
     test_key_range(data)
+    test_shorten_under_key(data)
     test_audio_stream(data)
     test_shorten_held(data)
     test_loop_fade(data)

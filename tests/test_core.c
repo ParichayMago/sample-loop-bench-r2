@@ -2470,6 +2470,148 @@ static void test_keys_range(void)
     }
 }
 
+/* The lowest and highest level of v from `from` to `to`, in dB, taking the
+ * level over `period` frames at a time. */
+static void level_span(const float *v, int from, int to, int period, double *lo, double *hi)
+{
+    double acc = 0;
+    for (int i = 0; i < period; i++)
+        acc += (double)v[from + i] * v[from + i];
+    *lo = *hi = 10 * log10(acc / period);
+    for (int i = from; i + period < to; i++) {
+        acc += (double)v[i + period] * v[i + period] - (double)v[i] * v[i];
+        double db = 10 * log10(fmax(acc, 1e-12) / period);
+        if (db < *lo) *lo = db;
+        if (db > *hi) *hi = db;
+    }
+}
+
+/* The loop end taken back while a key is held, with the note at every sort
+ * of place in the loop: the key goes on sounding, and what it plays is what
+ * the engine plays when its loop is cut short at that moment, at the speed
+ * of the key. test_shortened_note checks the engine itself: that it comes
+ * round into the short loop in step and is from then on the note and its
+ * loop. Here every key is held to that, with no gap and no click of its
+ * own. */
+static void test_keys_shortened(const Sample *s)
+{
+    enum { ROOT = 55, AFTER = 14000, REF = 46000, OUT = 92000, LEAD = 1000 };
+    static float out[OUT], ref[REF];
+    static Keys k;
+    const float *src = s->ch[0];
+    const int rate = s->rate;
+
+    /* The reed in a loop of 80 cycles, cut down to its first 20. */
+    int64_t ls = sample_zero_near(s, 11000, 200, 0, s->frames), cut = ls, le;
+    for (int i = 0; i < 20; i++)
+        cut = sample_zero_step(s, cut, 1, 0, s->frames);
+    le = cut;
+    for (int i = 0; i < 60; i++)
+        le = sample_zero_step(s, le, 1, 0, s->frames);
+    int cycle = (int)((cut - ls) / 20);
+    double note_lo, note_hi;
+    level_span(src, (int)ls - 441 - cycle, (int)le + cycle, cycle, &note_lo, &note_hi);
+
+    static const int fades[] = {441, 0};
+    static const int keys[] = {55, 62, 43, 74};
+    for (size_t f = 0; f < sizeof fades / sizeof *fades; f++) {
+        for (size_t q = 0; q < sizeof keys / sizeof *keys; q++) {
+            int key = keys[q], fade = fades[f];
+            double ratio = note_ratio(key, ROOT);
+            int period = (int)lround(cycle / ratio);
+            int cases = 0, room = 0, near = 0, past = 0, fading = 0;
+            int dropped = 0, outside = 0, differ = 0, gaps = 0, compared = 0;
+            double worst = 0, steepest = 0, dip = 0, bump = 0;
+            for (int64_t off = 0; off < le - ls; off += 397, cases++) {
+                int m = (int)((double)(le + off) / ratio), n = (int)(AFTER / ratio);
+                memset(out, 0, sizeof(float) * (size_t)(m + n));
+                keys_init(&k, rate);
+                press(&k, s, ls, le, fade, key, ROOT);
+                keys_mix(&k, out, m);
+
+                /* Where the key's own engine is when the end is taken back:
+                 * above the root it is ahead of what has been heard. */
+                const Voice *v = keys_newest(&k);
+                int64_t played = key == ROOT ? m : v->got, at = v->eng.pos;
+                if (v->eng.xf_len) fading++;
+                else if (at + fade <= cut) room++;
+                else if (at < cut) near++;
+                else past++;
+                keys_set_loop(&k, ls, cut);
+                keys_mix(&k, out + m, n);
+
+                v = keys_newest(&k);
+                dropped += !v || keys_sounding(&k) != 1 || v->note != key;
+                outside += !v || !v->eng.playing || v->eng.pos < ls || v->eng.pos >= cut ||
+                           v->eng.wrap_at != cut || v->eng.wrap_to != ls;
+
+                /* The engine, with its loop cut short at that same frame.
+                 * With no fade it jumps back, in step, and what it plays
+                 * has a corner there. */
+                Engine e;
+                int64_t jumps[64];
+                int nj = 0;
+                play_loop(&e, s, ls, le, fade);
+                for (int64_t i = 0, last = -1; i < REF; i++) {
+                    if (i == played)
+                        engine_set_loop(&e, ls, cut);
+                    int64_t pos = e.pos;
+                    engine_render(&e, ref + i, 1);
+                    if (fade == 0 && pos != last + 1 && nj < 64)
+                        jumps[nj++] = i;
+                    last = pos;
+                }
+
+                /* A key off the root is compared at every fifth frame, by
+                 * the curve that passes all a recording holds; the corners
+                 * are left out, where no two curves agree. */
+                int from = m - (int)(LEAD / ratio), to = m + n;
+                if (key == ROOT) {
+                    differ += memcmp(out + from, ref + from, sizeof(float) * (size_t)(to - from)) != 0;
+                } else {
+                    double far = 0, peak = 0;
+                    for (int i = from, j = 0; i < to; i++) {
+                        peak = fmax(peak, fabs(out[i]));
+                        while (j < nj && jumps[j] + 100 < i * ratio) j++;
+                        if (i % 5 || (j < nj && jumps[j] - 100 < i * ratio))
+                            continue;
+                        far = fmax(far, fabs(out[i] - stream_at(ref, REF, i * ratio)));
+                        compared++;
+                    }
+                    worst = fmax(worst, far / peak);
+                }
+                steepest = fmax(steepest, max_step(out, from, to) /
+                                              (ratio * max_step(ref, (int)(from * ratio),
+                                                                (int)(to * ratio))));
+                double lo, hi;
+                level_span(out, from, to, period, &lo, &hi);
+                dip = fmax(dip, note_lo - lo);
+                bump = fmax(bump, hi - note_hi);
+                gaps += lo < note_lo - 0.5 || hi > note_hi + 0.5;
+            }
+            char name[8];
+            note_name(key, name, sizeof name);
+            char close[80];
+            if (key == ROOT)
+                snprintf(close, sizeof close, "sample for sample (%d times not)", differ);
+            else
+                snprintf(close, sizeof close, "at the speed of the key, within %.4f%% of its peak",
+                         100 * worst);
+            CHECK(past >= 10 && room >= 3 && (fade == 0 || near + fading >= 1) && dropped == 0 &&
+                  outside == 0 && differ == 0 && worst < 0.0005 && gaps == 0 && steepest < 1.1 &&
+                  (key == ROOT || compared > cases * 2000 / ratio),
+                  "%s held while the loop end is taken back, with a %.0f ms fade, %d times "
+                  "(%d with the note past the new end, %d near it or in a fade, %d short of "
+                  "it): the key holds (%d dropped) and is in the short loop (%d not); it "
+                  "plays what the engine plays with its loop cut short there, %s; "
+                  "no gap (level %.2f dB below and %.2f dB above the note's at most) and no "
+                  "click (steepest step %.2f of the engine's at that speed)",
+                  name, fade * 1000.0 / rate, cases, past, near + fading, room, dropped, outside,
+                  close, fmax(dip, 0), fmax(bump, 0), steepest);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     if (argc != 2) {
@@ -2502,6 +2644,7 @@ int main(int argc, char **argv)
         test_slid_note(s);
         test_shortened_note(s);
         test_keys(s);
+        test_keys_shortened(s);
         test_save(s, argv[1]);
     }
     test_note_names();

@@ -304,16 +304,20 @@ what is played, a held note whose whole loop is nudged along it, a
 loop shortened under a held note against the same loop played from the
 start, and the keyboard: note names, the pitch found for the reed, the root
 key against the recording, other keys against the root key's output read at
-their speed, attack and loop, and what is left out above half the output
-rate) and then drives the real editor in a
+their speed, attack and loop, what is left out above half the output
+rate, and keys held while the loop end is taken back from under them against
+the engine with its loop cut short at the same moment) and then drives the
+real editor in a
 private headless X display (needs Xvfb, xdotool and Python 3): it plays the
 fixture, drags the markers and the whole loop, changes the fade and nudges the
 loop with the arrow keys during playback, plays the keyboard with the
 computer keys and the mouse, sets the root note and the low and high keys,
-and checks the editor
+pulls the loop end back past the playhead under a held key, and checks the
+editor
 state, the audio sent to the output (the root key against the recording, a
 fifth above it for its pitch and against the root key's output at that
-speed) and, where a screenshot can be taken (scrot), the shading.
+speed, and a held key through a shortened loop for gaps, clicks and the loop
+it is left in) and, where a screenshot can be taken (scrot), the shading.
 No sound is played during tests.
 
 ## Layout
